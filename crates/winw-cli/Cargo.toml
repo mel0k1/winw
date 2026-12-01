@@ -1,0 +1,18 @@
+[package]
+name = "winw-cli"
+description = "WINW command line tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "winw"
+path = "src/main.rs"
+
+[dependencies]
+winw-core.workspace = true
+winw-net.workspace = true
+clap = { version = "4", features = ["derive"] }
