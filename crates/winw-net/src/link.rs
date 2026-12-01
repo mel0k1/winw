@@ -1,0 +1,62 @@
+use socket2::{Domain, Protocol, Socket, Type};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::time::Duration;
+
+pub const MULTICAST_GROUP: Ipv4Addr = Ipv4Addr::new(239, 87, 87, 87);
+pub const DISCOVERY_PORT: u16 = 38787;
+pub const MULTICAST_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(MULTICAST_GROUP), DISCOVERY_PORT);
+
+pub trait Link: Send + Sync + 'static {
+    fn send_to(&self, addr: SocketAddr, data: &[u8]) -> io::Result<()>;
+    fn recv_from(&self, data: &mut [u8]) -> io::Result<(usize, SocketAddr)>;
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+    fn local_addr(&self) -> io::Result<SocketAddr>;
+}
+
+pub struct UdpLink {
+    socket: UdpSocket,
+}
+
+impl UdpLink {
+    pub fn bind_data(port: u16) -> io::Result<Self> {
+        let socket = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))?;
+        socket.set_multicast_loop_v4(true).ok();
+        socket.set_multicast_ttl_v4(4).ok();
+        Ok(UdpLink { socket })
+    }
+
+    pub fn bind_discovery() -> io::Result<Self> {
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        socket.set_reuse_address(true)?;
+        #[cfg(unix)]
+        socket.set_reuse_port(true).ok();
+        let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT));
+        socket.bind(&any.into())?;
+        socket.set_nonblocking(false)?;
+        let socket = UdpSocket::from(socket);
+        socket
+            .join_multicast_v4(&MULTICAST_GROUP, &Ipv4Addr::UNSPECIFIED)
+            .ok();
+        socket.set_multicast_loop_v4(true).ok();
+        Ok(UdpLink { socket })
+    }
+}
+
+impl Link for UdpLink {
+    fn send_to(&self, addr: SocketAddr, data: &[u8]) -> io::Result<()> {
+        self.socket.send_to(data, addr).map(|_| ())
+    }
+
+    fn recv_from(&self, data: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        self.socket.recv_from(data)
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.socket.set_read_timeout(timeout)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+}

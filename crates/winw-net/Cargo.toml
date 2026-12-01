@@ -1,0 +1,13 @@
+[package]
+name = "winw-net"
+description = "WINW transport: FAST and RELY modes, discovery, UDP and in-memory links"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+winw-core.workspace = true
+socket2.workspace = true

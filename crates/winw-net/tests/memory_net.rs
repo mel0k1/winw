@@ -1,0 +1,101 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use winw_core::wid::Wid;
+use winw_net::hub::MemoryHub;
+use winw_net::node::{Event, Mode, Node, NodeBuilder};
+use winw_net::table::PeerInfo;
+
+fn build(hub: &Arc<MemoryHub>, port: u16, alias: &str, peer: Option<SocketAddr>) -> Node {
+    Node::start(NodeBuilder {
+        wid: Wid::random(),
+        alias: alias.to_owned(),
+        port,
+        peer,
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: Some(Arc::new(hub.attach(port))),
+    })
+    .expect("node starts")
+}
+
+fn wait_message(node: &Node, timeout: Duration) -> (Wid, Vec<u8>) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            panic!("no message within {timeout:?}");
+        }
+        match node.events().recv_timeout(left) {
+            Ok(Event::Message { src, data }) => return (src, data),
+            Ok(_) => {}
+            Err(_) => panic!("no message within {timeout:?}"),
+        }
+    }
+}
+
+fn wait_peer(sender: &Node, other: &Node, timeout: Duration) -> PeerInfo {
+    sender
+        .wait_peer(other.wid(), timeout)
+        .unwrap_or_else(|| panic!("{} not discovered", other.alias()))
+}
+
+#[test]
+fn reliable_transfer_recovers_from_loss() {
+    let hub = MemoryHub::new(30);
+    let a = build(&hub, 21001, "alpha", None);
+    let addr = a.data_addr().expect("memory addr");
+    let b = build(&hub, 21002, "beta", Some(addr));
+    let target = wait_peer(&a, &b, Duration::from_secs(5));
+    let payload: Vec<u8> = (0..250_000u32).map(|i| (i % 253) as u8).collect();
+    a.send_message(target, &payload, Mode::Rely)
+        .expect("rely survives loss");
+    let (src, data) = wait_message(&b, Duration::from_secs(10));
+    assert_eq!(src, a.wid());
+    assert_eq!(data, payload);
+    a.shutdown();
+    b.shutdown();
+}
+
+#[test]
+fn ping_pongs_over_memory_link() {
+    let hub = MemoryHub::new(0);
+    let a = build(&hub, 21003, "alpha", None);
+    let addr = a.data_addr().expect("memory addr");
+    let b = build(&hub, 21004, "beta", Some(addr));
+    let target = wait_peer(&a, &b, Duration::from_secs(5));
+    let rtt = a.ping(target, Duration::from_secs(3)).expect("pong");
+    assert!(rtt < Duration::from_secs(2));
+    a.shutdown();
+    b.shutdown();
+}
+
+#[test]
+fn multicast_hello_discovers_peers_without_bootstrap() {
+    let hub = MemoryHub::new(10);
+    let a = build(&hub, 21005, "alpha", None);
+    let b = build(&hub, 21006, "beta", None);
+    let found_b = wait_peer(&a, &b, Duration::from_secs(5));
+    let found_a = wait_peer(&b, &a, Duration::from_secs(5));
+    assert_eq!(found_b.wid, b.wid());
+    assert_eq!(found_a.wid, a.wid());
+    a.shutdown();
+    b.shutdown();
+}
+
+#[test]
+fn fast_mode_delivers_on_clean_link() {
+    let hub = MemoryHub::new(0);
+    let a = build(&hub, 21007, "alpha", None);
+    let addr = a.data_addr().expect("memory addr");
+    let b = build(&hub, 21008, "beta", Some(addr));
+    let target = wait_peer(&a, &b, Duration::from_secs(5));
+    let payload = b"winw fast lane".to_vec();
+    a.send_message(target, &payload, Mode::Fast).expect("send");
+    let (src, data) = wait_message(&b, Duration::from_secs(5));
+    assert_eq!(src, a.wid());
+    assert_eq!(data, payload);
+    a.shutdown();
+    b.shutdown();
+}
