@@ -1,0 +1,110 @@
+# WINW
+
+```
+██╗    ██╗██╗███╗   ██╗██╗    ██╗
+██║    ██║██║████╗  ██║██║    ██║
+██║ █╗ ██║██║██╔██╗ ██║██║ █╗ ██║
+██║███╗██║██║██║╚██╗██║██║███╗██║
+╚███╔███╔╝██║██║ ╚████║╚███╔███╔╝
+ ╚══╝╚══╝ ╚═╝╚═╝  ╚═══╝ ╚══╝╚══╝
+```
+
+WINW (Why Its Not Working) is an experimental network stack in Rust. Nodes talk over UDP, address each other with short symbol codes instead of IP, and pick between two transports: FAST for raw speed and RELY for confirmed delivery.
+
+[![ci](https://github.com/mel0k1/winw/actions/workflows/ci.yml/badge.svg)](https://github.com/mel0k1/winw/actions/workflows/ci.yml)
+![rust](https://img.shields.io/badge/rust-1.75%2B-orange)
+[![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+Русская версия: [README.md](README.md)
+
+## why
+
+An IPv4 header takes 20 bytes. UDP adds 8, TCP adds 20. A two-node chat spends 40 bytes of overhead on every packet. WINW fits addresses, packet type and message number into 22 bytes.
+
+This is a learning project, not a standard. There is no internet compatibility and no RFC ambitions. The point is a stack you can read in one evening and break for fun. The sources contain zero comments, and CI enforces that; names are supposed to speak for themselves.
+
+## install
+
+Rust 1.75 or newer.
+
+```bash
+git clone https://github.com/mel0k1/winw.git
+cd winw
+cargo build --release
+```
+
+The binary lands in `target/release/winw`.
+
+## two terminals
+
+The first command runs node alpha, the second runs beta. beta learns alpha's address through the bootstrap peer, after that nodes find each other on their own.
+
+```bash
+cargo run --release -- node --alias alpha --port 38701
+```
+
+```bash
+cargo run --release -- node --alias beta --port 38702 --peer 127.0.0.1:38701
+```
+
+Inside there is a REPL with the commands who, send, file, ping, bench, stats. One-shot commands work without a REPL:
+
+```bash
+winw ping beta
+# pong from ~yvqac8ht alias=beta rtt=0.0ms
+
+winw send beta "winw works, tcp is resting"
+# sent 27 bytes to ~yvqac8ht via rely
+
+winw file beta demo.txt
+# file demo.txt sent (22 bytes)
+```
+
+Incoming files land in the `winw-files` directory at the receiver.
+
+## addresses instead of IP
+
+On first start a node gets a WID: a 48-bit number encoded as eight characters of a 64-symbol alphabet (letters, digits, hash and exclamation mark). On screen it looks like `~bxE!VIlH`. The WID is stored in a state file and survives restarts.
+
+For humans there are aliases. Discovery runs through the multicast group 239.87.87.87 on port 38787; networks without multicast fall back to the `--peer` address of a known node.
+
+## two modes
+
+| | FAST | RELY |
+|---|------|------|
+| delivery | best effort, duplicates filtered | confirmed with a per-block bitmap |
+| segment order | not guaranteed | restored |
+| control traffic | none | 57 bytes per block confirmation |
+| use case | games, telemetry | chat, files |
+
+RELY splits a message into 1024-byte segments and sends them in blocks of 256. The receiver answers with a bitmap of what arrived, the sender patches the gaps on a timer. One message goes up to 16 MiB.
+
+## speed
+
+Measured on localhost inside one container, loss-free link:
+
+```
+confirmed goodput: 4 MiB in 1.98s = 17.0 Mbps
+push rate, delivery not guaranteed: 4 MiB in 0.01s = 3671.3 Mbps
+```
+
+RELY is capped by its send-block-then-wait scheme, FAST is capped by syscalls only. Real LAN numbers will differ. Faster RELY is item one on the plans list.
+
+## protocol
+
+A packet starts with a 22-byte header: the `WNW` magic, version, kind, flags, sender and receiver WIDs, message number. The body carries a data segment, an acknowledgment bitmap, an alias for hello, or nothing for ping. The full byte layout lives in [docs/PROTOCOL.md](docs/PROTOCOL.md) (Russian for now).
+
+## what is missing
+
+No encryption, no cross-network routing, no congestion control. Nodes see each other inside one LAN or through an explicit address. RELY sends a whole block and repairs gaps on a timer, so wide pipes will beat it. The bootstrap address accepts IPv4 only.
+
+## plans
+
+- block pipelining in RELY: send the next block before the previous one is confirmed
+- sliding window instead of blocks
+- payload encryption
+- copy-free receive path
+
+## license
+
+MIT, author mel0k1.
