@@ -7,6 +7,23 @@ use winw_core::wid::Wid;
 
 pub const PEER_TTL: Duration = Duration::from_secs(20);
 pub const HANDSHAKE_TTL: Duration = Duration::from_secs(60);
+pub const PATH_MAX: usize = 4;
+pub const PATH_PENALTY: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone)]
+pub struct Path {
+    pub addr: SocketAddr,
+    pub via_gateway: bool,
+    pub last_seen: Instant,
+    pub penalty_until: Option<Instant>,
+}
+
+impl Path {
+    fn penalized(&self) -> bool {
+        self.penalty_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PeerInfo {
@@ -22,39 +39,137 @@ impl PeerInfo {
     }
 }
 
+#[derive(Debug)]
+struct PeerEntry {
+    wid: Wid,
+    alias: String,
+    paths: Vec<Path>,
+}
+
 #[derive(Debug, Default)]
 pub struct PeerTable {
-    peers: HashMap<Wid, PeerInfo>,
+    peers: HashMap<Wid, PeerEntry>,
 }
 
 impl PeerTable {
-    pub fn note(&mut self, wid: Wid, alias: String, addr: SocketAddr) -> bool {
+    pub fn note(&mut self, wid: Wid, alias: String, addr: SocketAddr, via_gateway: bool) -> bool {
         let fresh = !self.peers.contains_key(&wid);
-        self.peers.insert(
+        let entry = self.peers.entry(wid).or_insert_with(|| PeerEntry {
             wid,
-            PeerInfo {
-                wid,
-                alias,
-                addr,
-                last_seen: Instant::now(),
-            },
-        );
+            alias: alias.clone(),
+            paths: Vec::new(),
+        });
+        entry.alias = alias;
+        Self::upsert_path(entry, addr, via_gateway);
         fresh
     }
 
+    pub fn touch(&mut self, wid: Wid, addr: SocketAddr, via_gateway: bool) {
+        let Some(entry) = self.peers.get_mut(&wid) else {
+            return;
+        };
+        Self::upsert_path(entry, addr, via_gateway);
+    }
+
+    fn upsert_path(entry: &mut PeerEntry, addr: SocketAddr, via_gateway: bool) {
+        if let Some(path) = entry.paths.iter_mut().find(|path| path.addr == addr) {
+            path.last_seen = Instant::now();
+            path.via_gateway = via_gateway;
+            path.penalty_until = None;
+            return;
+        }
+        if entry.paths.len() >= PATH_MAX {
+            let oldest = entry
+                .paths
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, path)| path.last_seen)
+                .map(|(index, _)| index);
+            if let Some(index) = oldest {
+                entry.paths.remove(index);
+            }
+        }
+        entry.paths.push(Path {
+            addr,
+            via_gateway,
+            last_seen: Instant::now(),
+            penalty_until: None,
+        });
+    }
+
+    fn best(entry: &PeerEntry) -> Option<&Path> {
+        let mut paths: Vec<&Path> = entry.paths.iter().collect();
+        paths.sort_by_key(|path| std::cmp::Reverse(path.last_seen));
+        let fresh_direct = paths
+            .iter()
+            .find(|path| !path.penalized() && !path.via_gateway)
+            .copied();
+        let fresh_any = paths.iter().find(|path| !path.penalized()).copied();
+        fresh_direct.or(fresh_any).or(paths.first().copied())
+    }
+
     pub fn lookup(&self, wid: Wid) -> Option<PeerInfo> {
-        self.peers.get(&wid).cloned()
+        let entry = self.peers.get(&wid)?;
+        let path = Self::best(entry)?;
+        Some(PeerInfo {
+            wid: entry.wid,
+            alias: entry.alias.clone(),
+            addr: path.addr,
+            last_seen: path.last_seen,
+        })
     }
 
     pub fn knows(&self, wid: Wid) -> bool {
         self.peers.contains_key(&wid)
     }
 
+    pub fn route(&self, wid: Wid) -> Vec<SocketAddr> {
+        let Some(entry) = self.peers.get(&wid) else {
+            return Vec::new();
+        };
+        let mut paths: Vec<&Path> = entry.paths.iter().collect();
+        paths.sort_by_key(|path| std::cmp::Reverse(path.last_seen));
+        let mut ordered: Vec<&Path> = Vec::with_capacity(paths.len());
+        for filter in [
+            |path: &Path| !path.penalized() && !path.via_gateway,
+            |path: &Path| !path.penalized(),
+            |_path: &Path| true,
+        ] {
+            for path in &paths {
+                if filter(path) && !ordered.iter().any(|seen| seen.addr == path.addr) {
+                    ordered.push(path);
+                }
+            }
+        }
+        ordered.into_iter().map(|path| path.addr).collect()
+    }
+
+    pub fn penalize(&mut self, wid: Wid, addr: SocketAddr) -> bool {
+        let Some(entry) = self.peers.get_mut(&wid) else {
+            return false;
+        };
+        match entry.paths.iter_mut().find(|path| path.addr == addr) {
+            Some(path) => {
+                path.penalty_until = Some(Instant::now() + PATH_PENALTY);
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn lookup_alias(&self, alias: &str) -> Option<PeerInfo> {
         self.peers
             .values()
             .find(|peer| peer.alias.eq_ignore_ascii_case(alias))
-            .cloned()
+            .and_then(|entry| {
+                let path = Self::best(entry)?;
+                Some(PeerInfo {
+                    wid: entry.wid,
+                    alias: entry.alias.clone(),
+                    addr: path.addr,
+                    last_seen: path.last_seen,
+                })
+            })
     }
 
     pub fn remove(&mut self, wid: Wid) -> bool {
@@ -62,20 +177,44 @@ impl PeerTable {
     }
 
     pub fn sweep(&mut self) -> Vec<Wid> {
-        let expired: Vec<Wid> = self
+        let mut dropped: Vec<Wid> = Vec::new();
+        let gone: Vec<Wid> = self
             .peers
             .iter()
-            .filter(|(_, peer)| peer.last_seen.elapsed() >= PEER_TTL)
+            .filter(|(_, entry)| {
+                entry
+                    .paths
+                    .iter()
+                    .all(|path| path.last_seen.elapsed() >= PEER_TTL)
+            })
             .map(|(wid, _)| *wid)
             .collect();
-        for wid in &expired {
+        for wid in &gone {
             self.peers.remove(wid);
         }
-        expired
+        dropped.extend(gone);
+        for entry in self.peers.values_mut() {
+            entry
+                .paths
+                .retain(|path| path.last_seen.elapsed() < PEER_TTL);
+        }
+        dropped
     }
 
     pub fn list(&self) -> Vec<PeerInfo> {
-        let mut out: Vec<PeerInfo> = self.peers.values().cloned().collect();
+        let mut out: Vec<PeerInfo> = self
+            .peers
+            .values()
+            .filter_map(|entry| {
+                let path = Self::best(entry)?;
+                Some(PeerInfo {
+                    wid: entry.wid,
+                    alias: entry.alias.clone(),
+                    addr: path.addr,
+                    last_seen: path.last_seen,
+                })
+            })
+            .collect();
         out.sort_by(|a, b| a.alias.cmp(&b.alias));
         out
     }
@@ -98,6 +237,10 @@ mod tests {
     use super::*;
     use winw_core::wid::WID_BYTES;
 
+    fn addr(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
     #[test]
     fn nonce_cache_rejects_replays_and_expires() {
         let wid = Wid::from_bytes([1; WID_BYTES]);
@@ -111,5 +254,71 @@ mod tests {
             *at -= HANDSHAKE_TTL;
         }
         assert!(cache.admit(wid, &nonce));
+    }
+
+    #[test]
+    fn direct_path_beats_gateway_and_recency_breaks_ties() {
+        let wid = Wid::from_bytes([2; WID_BYTES]);
+        let mut table = PeerTable::default();
+        table.note(wid, "peer".into(), addr(7001), true);
+        assert_eq!(table.lookup(wid).unwrap().addr, addr(7001));
+        table.note(wid, "peer".into(), addr(7002), true);
+        assert_eq!(table.lookup(wid).unwrap().addr, addr(7002));
+        table.note(wid, "peer".into(), addr(7003), false);
+        assert_eq!(table.lookup(wid).unwrap().addr, addr(7003));
+        let route = table.route(wid);
+        assert_eq!(route[0], addr(7003));
+        assert!(route.contains(&addr(7001)) && route.contains(&addr(7002)));
+    }
+
+    #[test]
+    fn penalty_demotes_path_until_it_expires() {
+        let wid = Wid::from_bytes([3; WID_BYTES]);
+        let mut table = PeerTable::default();
+        table.note(wid, "peer".into(), addr(7001), true);
+        table.note(wid, "peer".into(), addr(7002), true);
+        assert_eq!(table.lookup(wid).unwrap().addr, addr(7002));
+        table.penalize(wid, addr(7002));
+        assert_eq!(table.lookup(wid).unwrap().addr, addr(7001));
+        assert_eq!(table.route(wid)[0], addr(7001));
+        assert_eq!(table.route(wid).last(), Some(&addr(7002)));
+        for path in table.peers.get_mut(&wid).unwrap().paths.iter_mut() {
+            if path.addr == addr(7002) {
+                path.penalty_until = Some(Instant::now() - Duration::from_millis(1));
+            }
+        }
+        assert_eq!(table.lookup(wid).unwrap().addr, addr(7002));
+    }
+
+    #[test]
+    fn path_cap_drops_oldest() {
+        let wid = Wid::from_bytes([4; WID_BYTES]);
+        let mut table = PeerTable::default();
+        for port in 7001..7006u16 {
+            table.note(wid, "peer".into(), addr(port), true);
+        }
+        let paths = &table.peers.get(&wid).unwrap().paths;
+        assert_eq!(paths.len(), PATH_MAX);
+        assert!(!paths.iter().any(|path| path.addr == addr(7001)));
+        assert!(paths.iter().any(|path| path.addr == addr(7005)));
+    }
+
+    #[test]
+    fn sweep_keeps_entry_while_one_path_is_fresh() {
+        let wid = Wid::from_bytes([5; WID_BYTES]);
+        let mut table = PeerTable::default();
+        table.note(wid, "peer".into(), addr(7001), true);
+        table.note(wid, "peer".into(), addr(7002), true);
+        for path in table.peers.get_mut(&wid).unwrap().paths.iter_mut() {
+            path.last_seen -= PEER_TTL;
+        }
+        table.note(wid, "peer".into(), addr(7002), true);
+        let dropped = table.sweep();
+        assert!(dropped.is_empty(), "fresh path must keep the entry alive");
+        assert_eq!(table.lookup(wid).unwrap().addr, addr(7002));
+        for path in table.peers.get_mut(&wid).unwrap().paths.iter_mut() {
+            path.last_seen -= PEER_TTL;
+        }
+        assert_eq!(table.sweep(), vec![wid]);
     }
 }

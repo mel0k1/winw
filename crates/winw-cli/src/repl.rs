@@ -15,7 +15,7 @@ pub struct NodeOptions<'a> {
     pub alias: Option<String>,
     pub port: u16,
     pub state: PathBuf,
-    pub peer: Option<String>,
+    pub peer: Vec<String>,
     pub hello_secs: u64,
     pub discovery: bool,
     pub key: Option<&'a str>,
@@ -34,21 +34,18 @@ pub fn run_node(options: NodeOptions<'_>) {
         relay,
     } = options;
     let node_state = load_or_create(&state, alias.as_deref());
-    let peer_addr = match peer.as_deref() {
-        Some(text) => match text.parse::<SocketAddr>() {
-            Ok(addr) => Some(addr),
-            Err(_) => {
-                eprintln!("ignoring bad --peer value {text:?}, expected ip:port");
-                None
-            }
-        },
-        None => None,
-    };
+    let mut peer_addrs = Vec::new();
+    for text in &peer {
+        match text.parse::<SocketAddr>() {
+            Ok(addr) => peer_addrs.push(addr),
+            Err(_) => eprintln!("ignoring bad --peer value {text:?}, expected ip:port"),
+        }
+    }
     let mut builder = NodeBuilder {
         wid: node_state.wid,
         alias: node_state.alias,
         port,
-        peer: peer_addr,
+        peer: peer_addrs,
         discovery,
         hello_period: Duration::from_secs(hello_secs.max(1)),
         link: None,
@@ -57,6 +54,7 @@ pub fn run_node(options: NodeOptions<'_>) {
     };
     let encrypted = builder.key.is_some();
     let discovery_enabled = builder.discovery;
+    let boots = builder.peer.clone();
     let node = match Node::start(clone_builder(&builder)) {
         Ok(node) => node,
         Err(first_error) if discovery => {
@@ -99,7 +97,7 @@ pub fn run_node(options: NodeOptions<'_>) {
             "off"
         }
     );
-    if let Some(peer) = peer_addr {
+    for peer in &boots {
         println!("  bootstrap peer: {peer}");
     }
     println!("type help for commands");
@@ -143,7 +141,7 @@ fn clone_builder(builder: &NodeBuilder) -> NodeBuilder {
         wid: builder.wid,
         alias: builder.alias.clone(),
         port: builder.port,
-        peer: builder.peer,
+        peer: builder.peer.clone(),
         discovery: builder.discovery,
         hello_period: builder.hello_period,
         link: None,

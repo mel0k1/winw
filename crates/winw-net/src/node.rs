@@ -30,6 +30,7 @@ pub const ACK_COALESCE: Duration = Duration::from_millis(10);
 pub const PACING_BURST: usize = 128;
 pub const PACING_PAUSE: Duration = Duration::from_millis(1);
 pub const MESSAGE_COMPRESS_MIN: usize = 64;
+pub const PATH_PROBE: Duration = Duration::from_millis(1500);
 
 fn compress_message(data: &[u8]) -> (Cow<'_, [u8]>, bool) {
     if data.len() < MESSAGE_COMPRESS_MIN {
@@ -119,6 +120,7 @@ struct Shared {
     key: Option<[u8; KEY_LEN]>,
     eph_sec: [u8; KEY_LEN],
     eph_pub: [u8; KEY_LEN],
+    gateways: Vec<SocketAddr>,
     relay: bool,
     events: Sender<Event>,
     running: Arc<AtomicBool>,
@@ -131,7 +133,7 @@ pub struct NodeBuilder {
     pub wid: Wid,
     pub alias: String,
     pub port: u16,
-    pub peer: Option<SocketAddr>,
+    pub peer: Vec<SocketAddr>,
     pub discovery: bool,
     pub hello_period: Duration,
     pub link: Option<Arc<dyn Link>>,
@@ -173,6 +175,7 @@ impl Node {
             key: builder.key,
             eph_sec,
             eph_pub,
+            gateways: builder.peer.clone(),
             relay: builder.relay,
             events: events_tx,
             running: Arc::new(AtomicBool::new(true)),
@@ -195,11 +198,11 @@ impl Node {
         }
         {
             let s = shared.clone();
-            let peer = builder.peer;
+            let peers = shared.gateways.clone();
             let period = builder.hello_period;
             std::thread::Builder::new()
                 .name("winw-hello".into())
-                .spawn(move || hello_loop(s, peer, period))?;
+                .spawn(move || hello_loop(s, peers, period))?;
         }
         {
             let s = shared.clone();
@@ -208,8 +211,8 @@ impl Node {
                 .spawn(move || sweeper_loop(s))?;
         }
         shared.send_hello(MULTICAST_ADDR);
-        if let Some(peer) = builder.peer {
-            shared.send_hello(peer);
+        for peer in &shared.gateways {
+            shared.send_hello(*peer);
         }
         Ok(Node {
             shared,
@@ -307,21 +310,46 @@ impl Node {
         }
         let seg_count = segs as u16;
         let msg_id = self.shared.seq.fetch_add(1, Ordering::Relaxed);
-        let wire = Wire {
-            peer: &peer,
-            msg_id,
-            seg_count,
-            data: &payload,
-            compressed,
-        };
         match mode {
             Mode::Fast => {
+                let wire = Wire {
+                    peer: &peer,
+                    msg_id,
+                    seg_count,
+                    data: &payload,
+                    compressed,
+                };
                 for index in 0..seg_count {
                     self.send_seg(&wire, index, false);
                 }
                 Ok(())
             }
-            Mode::Rely => self.send_reliable(&wire),
+            Mode::Rely => {
+                let mut route = self.shared.table.lock().unwrap().route(peer.wid);
+                if route.is_empty() {
+                    route = vec![peer.addr];
+                }
+                let probe = (route.len() > 1).then_some(PATH_PROBE);
+                for (attempt, addr) in route.iter().enumerate() {
+                    let mut hop = peer.clone();
+                    hop.addr = *addr;
+                    let wire = Wire {
+                        peer: &hop,
+                        msg_id,
+                        seg_count,
+                        data: &payload,
+                        compressed,
+                    };
+                    match self.send_reliable(&wire, probe) {
+                        Ok(()) => return Ok(()),
+                        Err(NetError::Timeout) if attempt + 1 < route.len() => {
+                            self.shared.table.lock().unwrap().penalize(peer.wid, *addr);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(NetError::Timeout)
+            }
         }
     }
 
@@ -385,7 +413,7 @@ impl Node {
         self.shared.send_packet(wire.peer.addr, &packet);
     }
 
-    fn send_reliable(&self, wire: &Wire) -> Result<(), NetError> {
+    fn send_reliable(&self, wire: &Wire, probe: Option<Duration>) -> Result<(), NetError> {
         let peer = wire.peer;
         let msg_id = wire.msg_id;
         let seg_count = wire.seg_count;
@@ -410,6 +438,8 @@ impl Node {
         let mut launched = 0u16;
         let mut pace = 0usize;
         let mut outcome = Ok(());
+        let mut first_flight: Option<Instant> = None;
+        let mut any_ack = false;
         while outcome.is_ok() && (launched < total_blocks || !flights.is_empty()) {
             while flights.len() < flow.cwnd && launched < total_blocks {
                 let flight = BlockFlight::new(launched, seg_count, flow.rto());
@@ -418,6 +448,9 @@ impl Node {
                 }
                 flights.push(flight);
                 launched += 1;
+                if first_flight.is_none() {
+                    first_flight = Some(Instant::now());
+                }
             }
             if outcome.is_err() || flights.is_empty() {
                 break;
@@ -435,6 +468,7 @@ impl Node {
             let mut lost = false;
             match rx.recv_timeout(wait.saturating_duration_since(now)) {
                 Ok((block, bitmap)) => {
+                    any_ack = true;
                     if let Some(flight) = flights.iter_mut().find(|f| f.block == block) {
                         if flight.note(bitmap, flow.rto()) {
                             lost = true;
@@ -448,10 +482,17 @@ impl Node {
                 break;
             }
             while let Ok((block, bitmap)) = rx.try_recv() {
+                any_ack = true;
                 if let Some(flight) = flights.iter_mut().find(|f| f.block == block) {
                     if flight.note(bitmap, flow.rto()) {
                         lost = true;
                     }
+                }
+            }
+            if let Some(probe) = probe {
+                if !any_ack && first_flight.is_some_and(|at| at.elapsed() >= probe) {
+                    outcome = Err(NetError::Timeout);
+                    break;
                 }
             }
             let now = Instant::now();
@@ -660,7 +701,7 @@ fn reader_loop(shared: Arc<Shared>, link: Arc<dyn Link>) {
     }
 }
 
-fn hello_loop(shared: Arc<Shared>, peer: Option<SocketAddr>, period: Duration) {
+fn hello_loop(shared: Arc<Shared>, peers: Vec<SocketAddr>, period: Duration) {
     while shared.running.load(Ordering::Relaxed) {
         shared.send_hello(MULTICAST_ADDR);
         let targets: Vec<SocketAddr> = shared
@@ -674,8 +715,8 @@ fn hello_loop(shared: Arc<Shared>, peer: Option<SocketAddr>, period: Duration) {
         for addr in targets {
             shared.send_hello(addr);
         }
-        if let Some(peer) = peer {
-            shared.send_hello(peer);
+        for peer in &peers {
+            shared.send_hello(*peer);
         }
         let mut slept = Duration::ZERO;
         while slept < period && shared.running.load(Ordering::Relaxed) {
@@ -759,7 +800,7 @@ impl Shared {
         match packet.kind {
             Kind::Hello => self.handle_hello(bytes, &packet, from),
             Kind::Data => self.handle_data(&packet, from),
-            Kind::Ack => self.handle_ack(&packet),
+            Kind::Ack => self.handle_ack(&packet, from),
             Kind::Ping => {
                 let pong = Packet::new(
                     Kind::Pong,
@@ -797,28 +838,36 @@ impl Shared {
         };
         if let Some(key) = &self.key {
             let expected = crypto::hello_auth(key, packet.src, packet.dst, nonce, alias, eph);
-            let confirmed = crypto::auth_matches(&expected, auth)
-                && self.handshakes.lock().unwrap().admit(packet.src, nonce);
-            if !confirmed {
+            if !crypto::auth_matches(&expected, auth) {
                 return;
             }
-            let Some(session) = crypto::session_key(key, &self.eph_sec, eph, packet.src, self.wid)
-            else {
-                return;
-            };
-            self.sessions.lock().unwrap().insert(packet.src, session);
         }
+        let admitted = match &self.key {
+            Some(_) => self.handshakes.lock().unwrap().admit(packet.src, nonce),
+            None => false,
+        };
+        let via_gateway = self.gateways.contains(&from);
         let alias = alias.chars().take(ALIAS_MAX).collect::<String>();
         let fresh = self
             .table
             .lock()
             .unwrap()
-            .note(packet.src, alias.clone(), from);
+            .note(packet.src, alias.clone(), from, via_gateway);
         if fresh {
             let _ = self.events.send(Event::PeerUp {
                 wid: packet.src,
                 alias,
             });
+        }
+        if let Some(key) = &self.key {
+            if admitted {
+                let Some(session) =
+                    crypto::session_key(key, &self.eph_sec, eph, packet.src, self.wid)
+                else {
+                    return;
+                };
+                self.sessions.lock().unwrap().insert(packet.src, session);
+            }
         }
         if packet.dst == Wid::BROADCAST {
             if self.relay {
@@ -835,21 +884,23 @@ impl Shared {
                     let _ = self.data_link.send_to(addr, bytes);
                 }
             }
-            let (nonce, auth) = self.signed_hello(packet.src);
-            let reply = Packet::new(
-                Kind::Hello,
-                false,
-                self.wid,
-                packet.src,
-                0,
-                Body::Hello {
-                    alias: &self.alias,
-                    nonce,
-                    auth,
-                    eph: self.eph_pub,
-                },
-            );
-            self.send_packet(from, &reply);
+            if self.key.is_none() || admitted {
+                let (nonce, auth) = self.signed_hello(packet.src);
+                let reply = Packet::new(
+                    Kind::Hello,
+                    false,
+                    self.wid,
+                    packet.src,
+                    0,
+                    Body::Hello {
+                        alias: &self.alias,
+                        nonce,
+                        auth,
+                        eph: self.eph_pub,
+                    },
+                );
+                self.send_packet(from, &reply);
+            }
         }
     }
 
@@ -865,6 +916,10 @@ impl Shared {
         if *seg_count == 0 || *seg_count as usize > chunk::MAX_SEGS {
             return;
         }
+        self.table
+            .lock()
+            .unwrap()
+            .touch(packet.src, from, self.gateways.contains(&from));
         let plain_limit = match self.key {
             Some(_) => chunk::SEG_MAX + crypto::TAG_LEN,
             None => chunk::SEG_MAX,
@@ -983,7 +1038,7 @@ impl Shared {
         self.send_packet(to, &reply);
     }
 
-    fn handle_ack(&self, packet: &Packet<'_>) {
+    fn handle_ack(&self, packet: &Packet<'_>, from: SocketAddr) {
         let Body::Ack {
             block_index,
             bitmap,
@@ -991,6 +1046,10 @@ impl Shared {
         else {
             return;
         };
+        self.table
+            .lock()
+            .unwrap()
+            .touch(packet.src, from, self.gateways.contains(&from));
         let key = (packet.src, packet.seq, *block_index);
         if let Some(tx) = self.acks.lock().unwrap().get(&key) {
             let _ = tx.send((*block_index, bitmap.to_vec()));

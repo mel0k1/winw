@@ -74,7 +74,7 @@ pub fn run(command: Command) -> Result<(), AppError> {
             timeout_ms,
             key,
         } => {
-            let node = spawn_node(peer.as_deref(), key.as_deref())?;
+            let node = spawn_node(&peer, key.as_deref())?;
             let target = resolve_or_fail(&node, &to, timeout_ms)?;
             let (wid, alias) = (target.wid, target.alias.clone());
             let outcome = node.ping(target, Duration::from_millis(timeout_ms));
@@ -96,7 +96,7 @@ pub fn run(command: Command) -> Result<(), AppError> {
             timeout_ms,
             key,
         } => {
-            let node = spawn_node(peer.as_deref(), key.as_deref())?;
+            let node = spawn_node(&peer, key.as_deref())?;
             let target = resolve_or_fail(&node, &to, timeout_ms)?;
             let wid = target.wid;
             let frame = text_frame(&text);
@@ -118,7 +118,7 @@ pub fn run(command: Command) -> Result<(), AppError> {
             timeout_ms,
             key,
         } => {
-            let node = spawn_node(peer.as_deref(), key.as_deref())?;
+            let node = spawn_node(&peer, key.as_deref())?;
             let target = resolve_or_fail(&node, &to, timeout_ms)?;
             let name = file_name(&path);
             let outcome = send_file(&node, target, &path, &name);
@@ -140,7 +140,7 @@ pub fn run(command: Command) -> Result<(), AppError> {
                     "bench size must be between 1 and 12 MiB".into(),
                 ));
             }
-            let node = spawn_node(peer.as_deref(), key.as_deref())?;
+            let node = spawn_node(&peer, key.as_deref())?;
             let target = resolve_or_fail(&node, &to, timeout_ms)?;
             let frame = bench_frame(megs as usize);
             let net_mode = to_mode(mode);
@@ -188,20 +188,20 @@ fn to_mode(mode: ModeArg) -> Mode {
     }
 }
 
-fn spawn_node(peer: Option<&str>, key: Option<&str>) -> Result<Node, AppError> {
-    let peer_addr = match peer {
-        Some(text) => Some(
+fn spawn_node(peer: &[String], key: Option<&str>) -> Result<Node, AppError> {
+    let mut peer_addrs = Vec::new();
+    for text in peer {
+        peer_addrs.push(
             text.parse::<SocketAddr>()
-                .map_err(|_| AppError::BadPeer(text.to_owned()))?,
-        ),
-        None => None,
-    };
+                .map_err(|_| AppError::BadPeer(text.clone()))?,
+        );
+    }
     let node_state = load_or_create(Path::new("winw-node.state"), None);
     Node::start(NodeBuilder {
         wid: node_state.wid,
         alias: node_state.alias,
         port: EPHEMERAL_PORT,
-        peer: peer_addr,
+        peer: peer_addrs,
         discovery: false,
         hello_period: HELLO_PERIOD,
         link: None,

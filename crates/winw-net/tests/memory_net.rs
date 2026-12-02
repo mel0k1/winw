@@ -1,5 +1,6 @@
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,14 +12,16 @@ use winw_net::link::Link;
 use winw_net::node::{Event, Mode, Node, NodeBuilder};
 use winw_net::table::PeerInfo;
 
+type WireCapture = Arc<Mutex<Vec<(SocketAddr, Vec<u8>)>>>;
+
 struct CapturingLink {
     inner: Arc<dyn Link>,
-    captured: Arc<Mutex<Vec<Vec<u8>>>>,
+    captured: WireCapture,
 }
 
 impl Link for CapturingLink {
     fn send_to(&self, addr: SocketAddr, data: &[u8]) -> io::Result<()> {
-        self.captured.lock().unwrap().push(data.to_vec());
+        self.captured.lock().unwrap().push((addr, data.to_vec()));
         self.inner.send_to(addr, data)
     }
 
@@ -38,6 +41,47 @@ impl Link for CapturingLink {
 struct BridgedLink {
     left: MemoryLink,
     right: MemoryLink,
+}
+
+struct KillableLink {
+    left: MemoryLink,
+    right: MemoryLink,
+    pass: Arc<AtomicBool>,
+}
+
+impl Link for KillableLink {
+    fn send_to(&self, addr: SocketAddr, data: &[u8]) -> io::Result<()> {
+        if !self.pass.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.left.send_to(addr, data)?;
+        self.right.send_to(addr, data)
+    }
+
+    fn recv_from(&self, data: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        if !self.pass.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(1));
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "relay is down"));
+        }
+        loop {
+            if let Ok(item) = self.left.recv_from(data) {
+                return Ok(item);
+            }
+            if let Ok(item) = self.right.recv_from(data) {
+                return Ok(item);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.left.set_read_timeout(timeout)?;
+        self.right.set_read_timeout(timeout)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.left.local_addr()
+    }
 }
 
 impl Link for BridgedLink {
@@ -79,7 +123,7 @@ fn build(
         wid: Wid::random(),
         alias: alias.to_owned(),
         port,
-        peer,
+        peer: peer.map(|addr| vec![addr]).unwrap_or_default(),
         discovery: false,
         hello_period: Duration::from_millis(200),
         link: Some(Arc::new(hub.attach(port))),
@@ -120,7 +164,7 @@ fn relay_on_two_hubs(relay: bool) -> (Node, Node, Node) {
         wid: Wid::random(),
         alias: "relay".to_owned(),
         port: 21046,
-        peer: None,
+        peer: Vec::new(),
         discovery: false,
         hello_period: Duration::from_millis(200),
         link: Some(Arc::new(BridgedLink {
@@ -339,7 +383,7 @@ fn oversized_segment_is_rejected() {
 #[test]
 fn stolen_passphrase_cannot_decrypt_captured_traffic() {
     let hub = MemoryHub::new(0);
-    let captured: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured: WireCapture = Arc::new(Mutex::new(Vec::new()));
     let inner: Arc<dyn Link> = Arc::new(hub.attach(21026));
     let wire = Arc::new(CapturingLink {
         inner,
@@ -349,7 +393,7 @@ fn stolen_passphrase_cannot_decrypt_captured_traffic() {
         wid: Wid::random(),
         alias: "alpha".to_owned(),
         port: 21026,
-        peer: None,
+        peer: Vec::new(),
         discovery: false,
         hello_period: Duration::from_millis(200),
         link: Some(wire),
@@ -368,7 +412,7 @@ fn stolen_passphrase_cannot_decrypt_captured_traffic() {
     assert_eq!(data, payload);
     let pass_key = winw_net::crypto::derive_key("kotiki 2012");
     let mut found_data = false;
-    for bytes in captured.lock().unwrap().iter() {
+    for (_addr, bytes) in captured.lock().unwrap().iter() {
         let packet = match Packet::decode(bytes) {
             Ok(packet) => packet,
             Err(_) => continue,
@@ -401,7 +445,7 @@ fn stolen_passphrase_cannot_decrypt_captured_traffic() {
 #[test]
 fn compressible_message_travels_shrunk() {
     let hub = MemoryHub::new(0);
-    let captured: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured: WireCapture = Arc::new(Mutex::new(Vec::new()));
     let inner: Arc<dyn Link> = Arc::new(hub.attach(21036));
     let wire = Arc::new(CapturingLink {
         inner,
@@ -411,7 +455,7 @@ fn compressible_message_travels_shrunk() {
         wid: Wid::random(),
         alias: "alpha".to_owned(),
         port: 21036,
-        peer: None,
+        peer: Vec::new(),
         discovery: false,
         hello_period: Duration::from_millis(200),
         link: Some(wire),
@@ -430,7 +474,7 @@ fn compressible_message_travels_shrunk() {
     assert_eq!(data, payload);
     let mut compressed_segs = 0;
     let mut wire_bytes = 0;
-    for bytes in captured.lock().unwrap().iter() {
+    for (_addr, bytes) in captured.lock().unwrap().iter() {
         let packet = match Packet::decode(bytes) {
             Ok(packet) => packet,
             Err(_) => continue,
@@ -452,6 +496,156 @@ fn compressible_message_travels_shrunk() {
     );
     a.shutdown();
     b.shutdown();
+}
+
+#[test]
+fn direct_path_beats_relay() {
+    let hub = MemoryHub::new(0);
+    let r = Node::start(NodeBuilder {
+        wid: Wid::random(),
+        alias: "relay".to_owned(),
+        port: 21041,
+        peer: Vec::new(),
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: Some(Arc::new(hub.attach(21041))),
+        key: Some(winw_net::crypto::derive_key("kotiki 2012")),
+        relay: true,
+    })
+    .expect("node starts");
+    let relay_addr = r.data_addr().expect("memory addr");
+    let captured: WireCapture = Arc::new(Mutex::new(Vec::new()));
+    let inner: Arc<dyn Link> = Arc::new(hub.attach(21042));
+    let wire = Arc::new(CapturingLink {
+        inner,
+        captured: captured.clone(),
+    });
+    let a = Node::start(NodeBuilder {
+        wid: Wid::random(),
+        alias: "alpha".to_owned(),
+        port: 21042,
+        peer: vec![relay_addr],
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: Some(wire),
+        key: Some(winw_net::crypto::derive_key("kotiki 2012")),
+        relay: false,
+    })
+    .expect("node starts");
+    let b = build(&hub, 21043, "beta", Some(relay_addr), Some("kotiki 2012"));
+    let target = wait_peer(&a, &b, Duration::from_secs(5));
+    assert_eq!(
+        a.peer(b.wid()).expect("beta known").addr,
+        b.data_addr().unwrap()
+    );
+    let payload = b"direct wins".to_vec();
+    a.send_message(target, &payload, Mode::Rely)
+        .expect("delivers");
+    let (src, data) = wait_message(&b, Duration::from_secs(10));
+    assert_eq!(src, a.wid());
+    assert_eq!(data, payload);
+    let beta_addr = b.data_addr().unwrap();
+    let mut saw_data = false;
+    for (addr, bytes) in captured.lock().unwrap().iter() {
+        if let Ok(Packet {
+            kind: Kind::Data, ..
+        }) = Packet::decode(bytes)
+        {
+            saw_data = true;
+            assert_eq!(*addr, beta_addr, "data must ride the direct path");
+        }
+    }
+    assert!(saw_data, "capture must hold data packets");
+    a.shutdown();
+    b.shutdown();
+    r.shutdown();
+}
+
+#[test]
+fn rely_fails_over_between_relays() {
+    let left = MemoryHub::new(0);
+    let right = MemoryHub::new(0);
+    let pass1 = Arc::new(AtomicBool::new(true));
+    let pass2 = Arc::new(AtomicBool::new(true));
+    let r1 = Node::start(NodeBuilder {
+        wid: Wid::random(),
+        alias: "relay-one".to_owned(),
+        port: 21046,
+        peer: Vec::new(),
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: Some(Arc::new(KillableLink {
+            left: left.attach(21046),
+            right: right.attach(21047),
+            pass: pass1.clone(),
+        })),
+        key: Some(winw_net::crypto::derive_key("kotiki 2012")),
+        relay: true,
+    })
+    .expect("node starts");
+    let r2 = Node::start(NodeBuilder {
+        wid: Wid::random(),
+        alias: "relay-two".to_owned(),
+        port: 21056,
+        peer: Vec::new(),
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: Some(Arc::new(KillableLink {
+            left: left.attach(21056),
+            right: right.attach(21057),
+            pass: pass2.clone(),
+        })),
+        key: Some(winw_net::crypto::derive_key("kotiki 2012")),
+        relay: true,
+    })
+    .expect("node starts");
+    let boot1 = r1.data_addr().expect("relay one addr");
+    let boot2 = r2.data_addr().expect("relay two addr");
+    let right1 = SocketAddr::from(([127, 0, 0, 1], 21047));
+    let right2 = SocketAddr::from(([127, 0, 0, 1], 21057));
+    let a = Node::start(NodeBuilder {
+        wid: Wid::random(),
+        alias: "alpha".to_owned(),
+        port: 21048,
+        peer: vec![boot1, boot2],
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: Some(Arc::new(left.attach(21048))),
+        key: Some(winw_net::crypto::derive_key("kotiki 2012")),
+        relay: false,
+    })
+    .expect("node starts");
+    let b = Node::start(NodeBuilder {
+        wid: Wid::random(),
+        alias: "beta".to_owned(),
+        port: 21049,
+        peer: vec![right1, right2],
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: Some(Arc::new(right.attach(21049))),
+        key: Some(winw_net::crypto::derive_key("kotiki 2012")),
+        relay: false,
+    })
+    .expect("node starts");
+    wait_peer(&a, &r1, Duration::from_secs(5));
+    wait_peer(&a, &r2, Duration::from_secs(5));
+    wait_peer(&b, &r1, Duration::from_secs(5));
+    wait_peer(&b, &r2, Duration::from_secs(5));
+    let target = wait_peer(&a, &b, Duration::from_secs(5));
+    pass2.store(false, std::sync::atomic::Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(600));
+    pass2.store(true, std::sync::atomic::Ordering::Relaxed);
+    pass1.store(false, std::sync::atomic::Ordering::Relaxed);
+    let payload: Vec<u8> = (0..30_000u32).map(|i| (i % 199) as u8).collect();
+    a.send_message(target, &payload, Mode::Rely)
+        .expect("rely must fail over to the second relay");
+    let (src, data) = wait_message(&b, Duration::from_secs(15));
+    assert_eq!(src, a.wid());
+    assert_eq!(data, payload);
+    a.shutdown();
+    b.shutdown();
+    r1.shutdown();
+    r2.shutdown();
 }
 
 #[test]

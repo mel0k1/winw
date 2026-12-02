@@ -86,7 +86,7 @@ fn start_node(hub: &Arc<MemoryHub>, port: u16, alias: &str, peer: Option<SocketA
         wid: Wid::random(),
         alias: alias.to_owned(),
         port,
-        peer,
+        peer: peer.map(|addr| vec![addr]).unwrap_or_default(),
         discovery: false,
         hello_period: Duration::from_millis(200),
         link: Some(Arc::new(DelayedLink::new(inner, ONE_WAY_DELAY))),

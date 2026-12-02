@@ -35,7 +35,7 @@ pub enum Command {
         #[arg(long, default_value = "winw-node.state")]
         state: PathBuf,
         #[arg(long)]
-        peer: Option<String>,
+        peer: Vec<String>,
         #[arg(long, default_value_t = 3)]
         hello_secs: u64,
         #[arg(long)]
@@ -48,7 +48,7 @@ pub enum Command {
     Ping {
         to: String,
         #[arg(long)]
-        peer: Option<String>,
+        peer: Vec<String>,
         #[arg(long, default_value_t = 3000)]
         timeout_ms: u64,
         #[arg(long)]
@@ -60,7 +60,7 @@ pub enum Command {
         #[arg(long, default_value = "rely")]
         mode: ModeArg,
         #[arg(long)]
-        peer: Option<String>,
+        peer: Vec<String>,
         #[arg(long, default_value_t = 15000)]
         timeout_ms: u64,
         #[arg(long)]
@@ -70,7 +70,7 @@ pub enum Command {
         to: String,
         path: PathBuf,
         #[arg(long)]
-        peer: Option<String>,
+        peer: Vec<String>,
         #[arg(long, default_value_t = 60000)]
         timeout_ms: u64,
         #[arg(long)]
@@ -83,7 +83,7 @@ pub enum Command {
         #[arg(long, default_value = "rely")]
         mode: ModeArg,
         #[arg(long)]
-        peer: Option<String>,
+        peer: Vec<String>,
         #[arg(long, default_value_t = 120000)]
         timeout_ms: u64,
         #[arg(long)]
