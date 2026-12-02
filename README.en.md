@@ -88,7 +88,7 @@ confirmed goodput: 4 MiB in 0.04s = 812.0 Mbps
 push rate, delivery not guaranteed: 4 MiB in 0.01s = 4403.6 Mbps
 ```
 
-On a 20 ms RTT link (the rtt_bench example) RELY does 503.7 Mbps versus 88 Mbps before pipelining. RELY used to be capped by its send-block-then-wait scheme; now the window slides over blocks and breathes by AIMD rules: it starts at 8 blocks (RELY_WINDOW_MIN), gains one block per clean confirmation, peaks at 64 blocks (RELY_WINDOW_MAX) and halves on timeouts or gaps in acknowledgments. Acknowledgments are coalesced per block, sends are paced 128 packets per millisecond. FAST is still capped by syscalls only. Real LAN numbers will differ.
+On a 20 ms RTT link (the rtt_bench example) RELY does 503.7 Mbps versus 88 Mbps before pipelining; repeated sends in the same process reach 566 Mbps because the window and the RTT estimate live between messages. The window slides over blocks and breathes by AIMD rules: it starts at 8 blocks (RELY_WINDOW_MIN), doubles on every clean round, peaks at 64 blocks (RELY_WINDOW_MAX) and halves to ssthresh on timeouts or acknowledgment gaps. RTT is tracked with an EWMA (srtt, rttvar); a block timeout equals srtt + 4 rttvar floored at 30 ms and capped at 3 seconds; a timeout on a block with visible progress only resends segments and never cuts the window. Flow state persists in the node: the next message to a peer starts from the achieved window, not from scratch. Acknowledgments are coalesced per block, the acknowledgment queue is drained fully before timeout scans, sends are paced 128 packets per millisecond. FAST is still capped by syscalls only. Real LAN numbers will differ.
 
 ## protocol
 
@@ -96,12 +96,11 @@ A packet starts with a 22-byte header: the `WNW` magic, version, kind, flags, se
 
 ## what is missing
 
-No cross-network routing: nodes see each other inside one LAN or through an explicit address. Encryption uses a shared passphrase with no peer verification, no key rotation and no forward secrecy. Congestion control is rough: the window halves only on timeouts and acknowledgment gaps, with no RTT estimate. The bootstrap address accepts IPv4 only.
+No cross-network routing: nodes see each other inside one LAN or through an explicit address. Encryption uses a shared passphrase with no peer verification, no key rotation and no forward secrecy. Congestion control is rough: the window halves only on silent blocks and repair-round gaps, without telling link load apart from host jitter. The bootstrap address accepts IPv4 only.
 
 ## plans
 
 - peer verification and key rotation on top of encryption
-- an RTT estimate and a window carried between messages instead of starting from scratch on every send
 - copy-free receive path
 
 ## license

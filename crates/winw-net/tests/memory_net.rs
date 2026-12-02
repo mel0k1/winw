@@ -142,6 +142,35 @@ fn encrypted_reliable_transfer_survives_loss() {
 }
 
 #[test]
+fn reliable_flow_state_persists_between_messages() {
+    let hub = MemoryHub::new(0);
+    let a = build(&hub, 21015, "alpha", None, None);
+    let addr = a.data_addr().expect("memory addr");
+    let b = build(&hub, 21016, "beta", Some(addr), None);
+    let target = wait_peer(&a, &b, Duration::from_secs(5));
+    let wid = target.wid;
+    let payload: Vec<u8> = (0..2_500_000u32).map(|i| (i % 241) as u8).collect();
+    a.send_message(target.clone(), &payload, Mode::Rely)
+        .expect("first message delivered");
+    let (src, data) = wait_message(&b, Duration::from_secs(15));
+    assert_eq!(src, a.wid());
+    assert_eq!(data, payload);
+    let info = a.flow(wid).expect("flow tracked after transfer");
+    assert!(info.srtt.is_some(), "rtt estimate exists after a transfer");
+    assert!(
+        info.cwnd > winw_net::node::RELY_WINDOW_MIN,
+        "window grew beyond the minimum"
+    );
+    a.send_message(target.clone(), &payload, Mode::Rely)
+        .expect("second message delivered");
+    let (src, data) = wait_message(&b, Duration::from_secs(15));
+    assert_eq!(src, a.wid());
+    assert_eq!(data, payload);
+    a.shutdown();
+    b.shutdown();
+}
+
+#[test]
 fn mismatched_keys_shed_fast_messages() {
     let hub = MemoryHub::new(0);
     let a = build(&hub, 21013, "alpha", None, Some("one key"));

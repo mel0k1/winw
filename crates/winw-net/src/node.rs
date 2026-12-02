@@ -19,6 +19,7 @@ pub const SWEEP_PERIOD: Duration = Duration::from_secs(2);
 pub const PARTIAL_TTL: Duration = Duration::from_secs(30);
 pub const RTO_INITIAL: Duration = Duration::from_millis(150);
 pub const RTO_MAX: Duration = Duration::from_secs(3);
+pub const RTO_FLOOR: Duration = Duration::from_millis(30);
 pub const BLOCK_DEADLINE: Duration = Duration::from_secs(30);
 pub const RELY_WINDOW_MIN: usize = 8;
 pub const RELY_WINDOW_MAX: usize = 64;
@@ -76,6 +77,7 @@ struct Shared {
     delivered: Arc<Mutex<HashMap<(Wid, u32), Instant>>>,
     acks: Arc<Mutex<AckRegistry>>,
     pings: Arc<Mutex<HashMap<u32, Sender<Instant>>>>,
+    flows: Arc<Mutex<HashMap<Wid, Flow>>>,
     key: Option<[u8; KEY_LEN]>,
     events: Sender<Event>,
     running: Arc<AtomicBool>,
@@ -121,6 +123,7 @@ impl Node {
             delivered: Arc::new(Mutex::new(HashMap::new())),
             acks: Arc::new(Mutex::new(HashMap::new())),
             pings: Arc::new(Mutex::new(HashMap::new())),
+            flows: Arc::new(Mutex::new(HashMap::new())),
             key: builder.key,
             events: events_tx,
             running: Arc::new(AtomicBool::new(true)),
@@ -194,6 +197,10 @@ impl Node {
             self.shared.tx_bytes.load(Ordering::Relaxed),
             self.shared.rx_bytes.load(Ordering::Relaxed),
         )
+    }
+
+    pub fn flow(&self, wid: Wid) -> Option<FlowInfo> {
+        self.shared.flows.lock().unwrap().get(&wid).map(Flow::info)
     }
 
     pub fn wait_peer(&self, wid: Wid, timeout: Duration) -> Option<PeerInfo> {
@@ -323,15 +330,21 @@ impl Node {
             }
         }
         let deadline = Instant::now() + BLOCK_DEADLINE;
+        let mut flow = *self
+            .shared
+            .flows
+            .lock()
+            .unwrap()
+            .entry(peer.wid)
+            .or_insert_with(Flow::new);
         let mut flights: Vec<BlockFlight> =
-            Vec::with_capacity(RELY_WINDOW_MIN.min(total_blocks as usize));
-        let mut cwnd = RELY_WINDOW_MIN;
+            Vec::with_capacity(flow.cwnd.min(total_blocks as usize));
         let mut launched = 0u16;
         let mut pace = 0usize;
         let mut outcome = Ok(());
         while outcome.is_ok() && (launched < total_blocks || !flights.is_empty()) {
-            while flights.len() < cwnd && launched < total_blocks {
-                let flight = BlockFlight::new(launched, seg_count);
+            while flights.len() < flow.cwnd && launched < total_blocks {
+                let flight = BlockFlight::new(launched, seg_count, flow.rto());
                 for seg in 0..flight.count {
                     self.paced_send_seg(
                         peer,
@@ -362,7 +375,7 @@ impl Node {
             match rx.recv_timeout(wait.saturating_duration_since(now)) {
                 Ok((block, bitmap)) => {
                     if let Some(flight) = flights.iter_mut().find(|f| f.block == block) {
-                        if flight.note(bitmap) {
+                        if flight.note(bitmap, flow.rto()) {
                             lost = true;
                         }
                     }
@@ -373,13 +386,25 @@ impl Node {
             if outcome.is_err() {
                 break;
             }
+            while let Ok((block, bitmap)) = rx.try_recv() {
+                if let Some(flight) = flights.iter_mut().find(|f| f.block == block) {
+                    if flight.note(bitmap, flow.rto()) {
+                        lost = true;
+                    }
+                }
+            }
             let now = Instant::now();
             let mut done: Vec<u16> = Vec::new();
             for flight in flights.iter_mut() {
                 if flight.complete() {
+                    if !flight.repair_round {
+                        flow.sample(flight.launched_at.elapsed());
+                    }
                     done.push(flight.block);
                 } else if now >= flight.next_rto_at {
-                    lost = true;
+                    if flight.latest.is_none() {
+                        lost = true;
+                    }
                     flight.repair_round = true;
                     for seg in flight.missing() {
                         self.paced_send_seg(peer, msg_id, seg_count, seg, data, &mut pace);
@@ -396,12 +421,13 @@ impl Node {
                     .unwrap()
                     .remove(&(peer.wid, msg_id, block));
             }
-            cwnd = if lost {
-                (cwnd / 2).max(RELY_WINDOW_MIN)
-            } else {
-                (cwnd + gained).min(RELY_WINDOW_MAX)
-            };
+            if lost {
+                flow.on_loss();
+            } else if gained > 0 {
+                flow.on_clean(gained);
+            }
         }
+        self.shared.flows.lock().unwrap().insert(peer.wid, flow);
         self.shared
             .acks
             .lock()
@@ -435,18 +461,20 @@ struct BlockFlight {
     rto: Duration,
     next_rto_at: Instant,
     repair_round: bool,
+    launched_at: Instant,
 }
 
 impl BlockFlight {
-    fn new(block: u16, seg_count: u16) -> Self {
+    fn new(block: u16, seg_count: u16, rto: Duration) -> Self {
         BlockFlight {
             block,
             start: chunk::block_start(block),
             count: chunk::block_len(seg_count, block),
             latest: None,
-            rto: RTO_INITIAL,
-            next_rto_at: Instant::now() + RTO_INITIAL,
+            rto,
+            next_rto_at: Instant::now() + rto,
             repair_round: false,
+            launched_at: Instant::now(),
         }
     }
 
@@ -463,15 +491,15 @@ impl BlockFlight {
         })
     }
 
-    fn note(&mut self, bitmap: Vec<u8>) -> bool {
+    fn note(&mut self, bitmap: Vec<u8>, rto: Duration) -> bool {
         let gapped = !chunk::missing_segments(&bitmap, self.start, self.count).is_empty();
         let improved = match &self.latest {
             Some(old) => acked_segs(&bitmap) > acked_segs(old),
             None => true,
         };
         if improved {
-            self.rto = RTO_INITIAL;
-            self.next_rto_at = Instant::now() + self.rto;
+            self.rto = rto;
+            self.next_rto_at = Instant::now() + rto;
             self.latest = Some(bitmap);
         }
         improved && gapped && self.repair_round
@@ -485,6 +513,80 @@ impl BlockFlight {
 
 fn acked_segs(bitmap: &[u8]) -> u32 {
     bitmap.iter().map(|byte| byte.count_ones()).sum()
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FlowInfo {
+    pub cwnd: usize,
+    pub srtt: Option<Duration>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Flow {
+    cwnd: usize,
+    ssthresh: Option<usize>,
+    srtt_us: Option<u64>,
+    rttvar_us: u64,
+    rto_us: u64,
+}
+
+impl Flow {
+    fn new() -> Self {
+        Flow {
+            cwnd: RELY_WINDOW_MIN,
+            ssthresh: None,
+            srtt_us: None,
+            rttvar_us: RTO_INITIAL.as_micros() as u64 / 2,
+            rto_us: RTO_INITIAL.as_micros() as u64,
+        }
+    }
+
+    fn sample(&mut self, rtt: Duration) {
+        let now = rtt.as_micros() as u64;
+        match self.srtt_us {
+            None => {
+                self.srtt_us = Some(now);
+                self.rttvar_us = now / 2;
+            }
+            Some(prev) => {
+                let err = prev.abs_diff(now);
+                self.rttvar_us = self.rttvar_us * 3 / 4 + err / 4;
+                self.srtt_us = Some(prev * 7 / 8 + now / 8);
+            }
+        }
+        let srtt = self.srtt_us.unwrap_or(now);
+        self.rto_us = (srtt + self.rttvar_us * 4)
+            .clamp(RTO_FLOOR.as_micros() as u64, RTO_MAX.as_micros() as u64);
+    }
+
+    fn rto(&self) -> Duration {
+        Duration::from_micros(self.rto_us)
+    }
+
+    fn on_clean(&mut self, gained: usize) {
+        if gained == 0 {
+            return;
+        }
+        match self.ssthresh {
+            Some(threshold) if self.cwnd >= threshold => {
+                self.cwnd = (self.cwnd + gained).min(RELY_WINDOW_MAX);
+            }
+            _ => self.cwnd = (self.cwnd * 2).min(RELY_WINDOW_MAX),
+        }
+    }
+
+    fn on_loss(&mut self) {
+        let cut = (self.cwnd / 2).max(RELY_WINDOW_MIN);
+        self.ssthresh = Some(cut);
+        self.cwnd = cut;
+    }
+
+    fn info(&self) -> FlowInfo {
+        FlowInfo {
+            cwnd: self.cwnd,
+            srtt: self.srtt_us.map(Duration::from_micros),
+        }
+    }
 }
 
 fn reader_loop(shared: Arc<Shared>, link: Arc<dyn Link>) {
@@ -756,5 +858,48 @@ impl Shared {
                 .fetch_add(bytes.len() as u64, Ordering::Relaxed);
             let _ = self.data_link.send_to(to, &bytes);
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flow_tracks_rtt_and_bounds_rto() {
+        let mut flow = Flow::new();
+        assert_eq!(flow.rto(), RTO_INITIAL);
+        flow.sample(Duration::from_millis(20));
+        assert_eq!(flow.srtt_us, Some(20_000));
+        flow.sample(Duration::from_millis(60));
+        let srtt = flow.srtt_us.expect("srtt known");
+        assert!(srtt > 20_000 && srtt < 60_000);
+        assert!(flow.rto() >= RTO_FLOOR);
+        assert!(flow.rto() <= RTO_MAX);
+    }
+
+    #[test]
+    fn flow_window_doubles_then_adds_after_loss() {
+        let mut flow = Flow::new();
+        flow.on_clean(4);
+        assert_eq!(flow.cwnd, RELY_WINDOW_MIN * 2);
+        for _ in 0..5 {
+            flow.on_clean(1);
+        }
+        assert_eq!(flow.cwnd, RELY_WINDOW_MAX);
+        flow.on_loss();
+        assert_eq!(flow.cwnd, RELY_WINDOW_MAX / 2);
+        assert_eq!(flow.ssthresh, Some(RELY_WINDOW_MAX / 2));
+        flow.on_clean(1);
+        assert_eq!(flow.cwnd, RELY_WINDOW_MAX / 2 + 1);
+    }
+
+    #[test]
+    fn flow_does_not_grow_without_progress() {
+        let mut flow = Flow::new();
+        flow.on_clean(0);
+        assert_eq!(flow.cwnd, RELY_WINDOW_MIN);
+        flow.on_loss();
+        flow.on_clean(0);
+        assert_eq!(flow.cwnd, RELY_WINDOW_MIN);
     }
 }

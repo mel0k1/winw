@@ -115,15 +115,25 @@ fn main() {
     let target = a
         .wait_peer(b.wid(), Duration::from_secs(5))
         .expect("peer discovered");
+    let wid = target.wid;
     let payload: Vec<u8> = (0..PAYLOAD_BYTES).map(|i| (i % 251) as u8).collect();
-    let started = Instant::now();
-    a.send_message(target, &payload, Mode::Rely)
-        .expect("rely delivers");
-    let elapsed = started.elapsed();
-    let mbps = PAYLOAD_BYTES as f64 * 8.0 / elapsed.as_secs_f64() / 1_000_000.0;
-    let data = wait_message(&b, Duration::from_secs(60));
-    assert_eq!(data, payload);
-    println!("rely 4 MiB over a 20 ms rtt link: {elapsed:.2?} = {mbps:.1} Mbps");
+    for round in 1..=3 {
+        let started = Instant::now();
+        a.send_message(target.clone(), &payload, Mode::Rely)
+            .expect("rely delivers");
+        let elapsed = started.elapsed();
+        let mbps = PAYLOAD_BYTES as f64 * 8.0 / elapsed.as_secs_f64() / 1_000_000.0;
+        let data = wait_message(&b, Duration::from_secs(60));
+        assert_eq!(data, payload);
+        println!("rely round {round}: 4 MiB over a 20 ms rtt link: {elapsed:.2?} = {mbps:.1} Mbps");
+        if let Some(info) = a.flow(wid) {
+            let srtt = info
+                .srtt
+                .map(|value| format!("{:.1} ms", value.as_secs_f64() * 1000.0))
+                .unwrap_or_else(|| "unknown".to_owned());
+            println!("  window: {} blocks, srtt: {}", info.cwnd, srtt);
+        }
+    }
     b.shutdown();
     a.shutdown();
 }
