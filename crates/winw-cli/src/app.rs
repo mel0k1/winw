@@ -201,6 +201,11 @@ pub fn run(command: Command) -> Result<(), AppError> {
             }
             let node = spawn_node(&state, &peer, key.as_deref(), ca.as_deref())?;
             let target = resolve_or_fail(&node, &to, timeout_ms)?;
+            // Warmup: the flow keeps bandwidth estimates between messages, so a
+            // short first transfer lets pacing and the window reflect the path.
+            let warmup = bench_frame(4);
+            node.send_message(target.clone(), &warmup, to_mode(mode))
+                .map_err(AppError::Net)?;
             let frame = bench_frame(megs as usize);
             let net_mode = to_mode(mode);
             let started = Instant::now();

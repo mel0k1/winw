@@ -28,7 +28,14 @@ pub const RELY_WINDOW_MIN: usize = 8;
 pub const RELY_WINDOW_MAX: usize = 64;
 pub const ACK_COALESCE: Duration = Duration::from_millis(10);
 pub const PACING_BURST: usize = 128;
-pub const PACING_PAUSE: Duration = Duration::from_millis(1);
+pub const PACING_MIN_BPS: f64 = (PACING_BURST * 1024 * 1000) as f64;
+pub const PACING_GAIN: f64 = 1.0;
+pub const BDP_GAIN: f64 = 2.0;
+pub const BW_WINDOW: Duration = Duration::from_secs(10);
+pub const RTPROP_WINDOW: Duration = Duration::from_secs(10);
+pub const MIN_SAMPLE_INTERVAL: Duration = Duration::from_millis(20);
+pub const PACING_MAX_BPS: f64 = PACING_MIN_BPS * 2.0;
+pub const RELY_BDP_MAX: usize = 256;
 pub const MESSAGE_COMPRESS_MIN: usize = 64;
 pub const PATH_PROBE: Duration = Duration::from_millis(1500);
 
@@ -471,7 +478,7 @@ impl Node {
         let mut flights: Vec<BlockFlight> =
             Vec::with_capacity(flow.cwnd.min(total_blocks as usize));
         let mut launched = 0u16;
-        let mut pace = 0usize;
+        let mut pacer = Pacer::new(flow.pacing_bps);
         let mut outcome = Ok(());
         let mut first_flight: Option<Instant> = None;
         let mut any_ack = false;
@@ -479,7 +486,7 @@ impl Node {
             while flights.len() < flow.cwnd && launched < total_blocks {
                 let flight = BlockFlight::new(launched, seg_count, flow.rto());
                 for seg in 0..flight.count {
-                    self.paced_send_seg(wire, flight.start + seg, &mut pace);
+                    self.paced_send_seg(wire, flight.start + seg, &mut pacer);
                 }
                 flights.push(flight);
                 launched += 1;
@@ -535,7 +542,11 @@ impl Node {
             for flight in flights.iter_mut() {
                 if flight.complete() {
                     if !flight.repair_round {
-                        flow.sample(flight.launched_at.elapsed());
+                        flow.note_delivery(
+                            flight.launched_at.elapsed(),
+                            flight.count as usize * chunk::SEG_MAX,
+                            Instant::now(),
+                        );
                     }
                     done.push(flight.block);
                 } else if now >= flight.next_rto_at {
@@ -544,7 +555,7 @@ impl Node {
                     }
                     flight.repair_round = true;
                     for seg in flight.missing() {
-                        self.paced_send_seg(wire, seg, &mut pace);
+                        self.paced_send_seg(wire, seg, &mut pacer);
                     }
                     flight.backoff();
                 }
@@ -573,12 +584,9 @@ impl Node {
         outcome
     }
 
-    fn paced_send_seg(&self, wire: &Wire, seg: u16, pace: &mut usize) {
+    fn paced_send_seg(&self, wire: &Wire, seg: u16, pacer: &mut Pacer) {
         self.send_seg(wire, seg, true);
-        *pace += 1;
-        if *pace % PACING_BURST == 0 {
-            std::thread::sleep(PACING_PAUSE);
-        }
+        pacer.wait();
     }
 }
 
@@ -644,10 +652,39 @@ fn acked_segs(bitmap: &[u8]) -> u32 {
     bitmap.iter().map(|byte| byte.count_ones()).sum()
 }
 
+struct Pacer {
+    rate_bps: f64,
+    burst_bytes: f64,
+    remaining: f64,
+}
+
+impl Pacer {
+    fn new(rate_bps: f64) -> Self {
+        // Bursts above the typical receive buffer (~200 datagrams) turn pacing
+        // into kernel-level packet loss, so the burst is capped in bytes.
+        let burst_bytes = (rate_bps * 0.005).clamp(8.0 * chunk::SEG_MAX as f64, 192.0 * 1024.0);
+        Pacer {
+            rate_bps,
+            burst_bytes,
+            remaining: burst_bytes,
+        }
+    }
+
+    fn wait(&mut self) {
+        self.remaining -= chunk::SEG_MAX as f64;
+        if self.remaining <= 0.0 {
+            let pause = (self.burst_bytes / self.rate_bps).clamp(0.0005, 0.02);
+            std::thread::sleep(Duration::from_secs_f64(pause));
+            self.remaining += self.burst_bytes;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct FlowInfo {
     pub cwnd: usize,
     pub srtt: Option<Duration>,
+    pub bw_mbps: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -657,6 +694,16 @@ struct Flow {
     srtt_us: Option<u64>,
     rttvar_us: u64,
     rto_us: u64,
+    delivered_bytes: u64,
+    delivered_mark: u64,
+    delivered_at: Option<Instant>,
+    bw_ring: [(Instant, u64); 8],
+    bw_next: usize,
+    bw_len: usize,
+    bw_bps: Option<u64>,
+    rtprop_us: Option<u64>,
+    rtprop_at: Option<Instant>,
+    pacing_bps: f64,
 }
 
 impl Flow {
@@ -667,6 +714,16 @@ impl Flow {
             srtt_us: None,
             rttvar_us: RTO_INITIAL.as_micros() as u64 / 2,
             rto_us: RTO_INITIAL.as_micros() as u64,
+            delivered_bytes: 0,
+            delivered_mark: 0,
+            delivered_at: None,
+            bw_ring: [(Instant::now(), 0); 8],
+            bw_next: 0,
+            bw_len: 0,
+            bw_bps: None,
+            rtprop_us: None,
+            rtprop_at: None,
+            pacing_bps: PACING_MIN_BPS,
         }
     }
 
@@ -692,6 +749,62 @@ impl Flow {
         Duration::from_micros(self.rto_us)
     }
 
+    fn note_delivery(&mut self, rtt: Duration, bytes: usize, now: Instant) {
+        if std::env::var("WINW_NO_BBR").is_ok() {
+            self.sample(rtt);
+            return;
+        }
+        self.sample(rtt);
+        let us = rtt.as_micros() as u64;
+        let expired = match self.rtprop_at {
+            Some(at) => now.saturating_duration_since(at) >= RTPROP_WINDOW,
+            None => true,
+        };
+        if self.rtprop_us.is_none() || expired || us < self.rtprop_us.unwrap_or(u64::MAX) {
+            self.rtprop_us = Some(us);
+            self.rtprop_at = Some(now);
+        }
+        self.delivered_bytes += bytes as u64;
+        let spaced = self
+            .delivered_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= MIN_SAMPLE_INTERVAL);
+        if self.delivered_at.is_none() || spaced {
+            if spaced {
+                let dt = now
+                    .saturating_duration_since(self.delivered_at.expect("spaced implies some"))
+                    .as_secs_f64();
+                let rate = ((self.delivered_bytes - self.delivered_mark) as f64 / dt) as u64;
+                self.bw_ring[self.bw_next] = (now, rate);
+                self.bw_next = (self.bw_next + 1) % self.bw_ring.len();
+                self.bw_len = (self.bw_len + 1).min(self.bw_ring.len());
+                let newest =
+                    self.bw_ring[(self.bw_next + self.bw_ring.len() - 1) % self.bw_ring.len()];
+                self.bw_bps = self.bw_ring[..self.bw_len]
+                    .iter()
+                    .filter(|(at, _)| now.saturating_duration_since(*at) < BW_WINDOW)
+                    .map(|&(_, rate)| rate)
+                    .max()
+                    .or(Some(newest.1));
+                let bw = self.bw_bps.unwrap_or(0) as f64;
+                self.pacing_bps = if bw > 0.0 {
+                    (PACING_GAIN * bw).clamp(PACING_MIN_BPS, PACING_MAX_BPS)
+                } else {
+                    PACING_MIN_BPS
+                };
+                if let Some(prop_us) = self.rtprop_us {
+                    let block_bytes = (chunk::SEG_MAX * 256) as f64;
+                    let bdp_blocks = (bw * prop_us as f64 / 1_000_000.0 / block_bytes) as usize;
+                    let target = ((bdp_blocks as f64 * BDP_GAIN) as usize).min(RELY_BDP_MAX);
+                    if target > self.cwnd {
+                        self.cwnd = target;
+                    }
+                }
+            }
+            self.delivered_at = Some(now);
+            self.delivered_mark = self.delivered_bytes;
+        }
+    }
+
     fn on_clean(&mut self, gained: usize) {
         if gained == 0 {
             return;
@@ -714,6 +827,7 @@ impl Flow {
         FlowInfo {
             cwnd: self.cwnd,
             srtt: self.srtt_us.map(Duration::from_micros),
+            bw_mbps: self.bw_bps.map(|bw| bw as f64 / 1_000_000.0),
         }
     }
 }
@@ -1225,5 +1339,71 @@ mod tests {
         flow.on_loss();
         flow.on_clean(0);
         assert_eq!(flow.cwnd, RELY_WINDOW_MIN);
+    }
+
+    #[test]
+    fn flow_estimates_bandwidth_and_raises_cwnd_for_bdp() {
+        let mut flow = Flow::new();
+        let base = Instant::now();
+        for step in 0..8u32 {
+            let at = base + Duration::from_millis(step as u64 * 25);
+            flow.note_delivery(Duration::from_millis(50), 10 * 1024 * 1024, at);
+        }
+        let bw = flow.bw_bps.expect("bandwidth estimated");
+        assert!(
+            bw > 300_000_000 && bw < 500_000_000,
+            "ten megabytes per twenty-five milliseconds is about 400 MB/s, got {bw}"
+        );
+        assert!(
+            flow.pacing_bps > PACING_MIN_BPS,
+            "pacing must exceed the static floor on a fast path"
+        );
+        assert!(
+            flow.cwnd > RELY_WINDOW_MAX,
+            "fat pipe with 50 ms rtt raises the window past the fixed cap"
+        );
+        assert!(flow.cwnd <= RELY_BDP_MAX);
+    }
+
+    #[test]
+    fn flow_keeps_static_pacing_without_estimates() {
+        let mut flow = Flow::new();
+        assert_eq!(flow.pacing_bps, PACING_MIN_BPS);
+        let base = Instant::now();
+        flow.note_delivery(Duration::from_millis(5), 1024, base);
+        assert_eq!(flow.pacing_bps, PACING_MIN_BPS, "first delivery only marks");
+        flow.note_delivery(
+            Duration::from_millis(5),
+            16 * 1024,
+            base + Duration::from_millis(25),
+        );
+        let bw = flow.bw_bps.expect("spaced delivery produces a rate");
+        assert!(bw > 0);
+        assert!(flow.pacing_bps >= PACING_MIN_BPS);
+        assert!(flow.pacing_bps <= PACING_MAX_BPS, "pacing respects the cap");
+    }
+
+    #[test]
+    fn pacer_holds_rate_and_never_blocks_forever() {
+        let mut fast = Pacer::new(200.0 * 1024.0 * 1024.0);
+        let started = Instant::now();
+        for _ in 0..64 {
+            fast.wait();
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "64 segments at 200 MB/s fit in one burst"
+        );
+        let mut slow = Pacer::new(1024.0 * 1024.0);
+        let started = Instant::now();
+        for _ in 0..64 {
+            slow.wait();
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(8),
+            "64 segments at 1 MB/s must cross several bursts"
+        );
+        assert!(elapsed < Duration::from_millis(300), "pacing is bounded");
     }
 }
