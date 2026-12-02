@@ -52,9 +52,6 @@ impl Kind {
     }
 }
 
-// Hello mirrors the fixed handshake wire layout: alias, nonce, auth, ephemeral
-// key and the PKI triple. Boxing would allocate on the discovery hot path, so
-// the size difference against the tiny control variants is accepted.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Body<'a> {

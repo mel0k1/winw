@@ -660,8 +660,6 @@ struct Pacer {
 
 impl Pacer {
     fn new(rate_bps: f64) -> Self {
-        // Bursts above the typical receive buffer (~200 datagrams) turn pacing
-        // into kernel-level packet loss, so the burst is capped in bytes.
         let burst_bytes = (rate_bps * 0.005).clamp(8.0 * chunk::SEG_MAX as f64, 192.0 * 1024.0);
         Pacer {
             rate_bps,
