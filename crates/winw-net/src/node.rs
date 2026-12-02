@@ -7,6 +7,7 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::crypto::{self, KEY_LEN};
 use crate::link::{Link, UdpLink, MULTICAST_ADDR};
 use crate::table::{PeerInfo, PeerTable};
 use winw_core::chunk::{self, Reassembler};
@@ -75,6 +76,7 @@ struct Shared {
     delivered: Arc<Mutex<HashMap<(Wid, u32), Instant>>>,
     acks: Arc<Mutex<AckRegistry>>,
     pings: Arc<Mutex<HashMap<u32, Sender<Instant>>>>,
+    key: Option<[u8; KEY_LEN]>,
     events: Sender<Event>,
     running: Arc<AtomicBool>,
     seq: AtomicU32,
@@ -90,6 +92,7 @@ pub struct NodeBuilder {
     pub discovery: bool,
     pub hello_period: Duration,
     pub link: Option<Arc<dyn Link>>,
+    pub key: Option<[u8; KEY_LEN]>,
 }
 
 pub struct Node {
@@ -118,6 +121,7 @@ impl Node {
             delivered: Arc::new(Mutex::new(HashMap::new())),
             acks: Arc::new(Mutex::new(HashMap::new())),
             pings: Arc::new(Mutex::new(HashMap::new())),
+            key: builder.key,
             events: events_tx,
             running: Arc::new(AtomicBool::new(true)),
             seq: AtomicU32::new(1),
@@ -279,7 +283,15 @@ impl Node {
         data: &[u8],
         rely: bool,
     ) {
-        let payload = chunk::slice_seg(data, index);
+        let plain = chunk::slice_seg(data, index);
+        let payload = match self.shared.key {
+            Some(key) => crypto::seal(
+                &key,
+                crypto::data_nonce(self.shared.wid, peer.wid, msg_id, index),
+                plain,
+            ),
+            None => plain.to_vec(),
+        };
         let packet = Packet::new(
             Kind::Data,
             rely,
@@ -289,7 +301,7 @@ impl Node {
             Body::Data {
                 seg_index: index,
                 seg_count,
-                payload: payload.to_vec(),
+                payload,
             },
         );
         self.shared.send_packet(peer.addr, &packet);
@@ -620,6 +632,17 @@ impl Shared {
         if *seg_count == 0 || *seg_count as usize > chunk::MAX_SEGS {
             return;
         }
+        let payload = match self.key {
+            Some(key) => match crypto::open(
+                &key,
+                crypto::data_nonce(packet.src, packet.dst, packet.seq, *seg_index),
+                payload,
+            ) {
+                Some(plain) => plain,
+                None => return,
+            },
+            None => payload.clone(),
+        };
         let block = chunk::block_index(*seg_index);
         let start = chunk::block_start(block);
         let count = chunk::block_len(*seg_count, block);
@@ -643,7 +666,7 @@ impl Shared {
                 None
             } else {
                 entry.last = Instant::now();
-                entry.reassembler.insert(*seg_index, payload.clone());
+                entry.reassembler.insert(*seg_index, payload);
                 let done = entry.reassembler.complete();
                 let ack = if packet.rely {
                     let bitmap = chunk::bitmap(|i| entry.reassembler.has(i), start, count);

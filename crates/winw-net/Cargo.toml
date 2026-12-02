@@ -11,3 +11,5 @@ rust-version.workspace = true
 [dependencies]
 winw-core.workspace = true
 socket2.workspace = true
+chacha20poly1305.workspace = true
+sha2.workspace = true

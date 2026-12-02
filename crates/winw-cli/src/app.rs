@@ -3,6 +3,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use winw_core::chunk;
+use winw_net::crypto;
 use winw_net::node::{Mode, NetError, Node, NodeBuilder, HELLO_PERIOD};
 use winw_net::table::PeerInfo;
 
@@ -47,8 +48,17 @@ pub fn run(command: Command) -> Result<(), AppError> {
             peer,
             hello_secs,
             no_discovery,
+            key,
         } => {
-            repl::run_node(alias, port, state, peer, hello_secs, !no_discovery);
+            repl::run_node(
+                alias,
+                port,
+                state,
+                peer,
+                hello_secs,
+                !no_discovery,
+                key.as_deref(),
+            );
             Ok(())
         }
         Command::Id { state } => {
@@ -60,8 +70,9 @@ pub fn run(command: Command) -> Result<(), AppError> {
             to,
             peer,
             timeout_ms,
+            key,
         } => {
-            let node = spawn_node(peer.as_deref())?;
+            let node = spawn_node(peer.as_deref(), key.as_deref())?;
             let target = resolve_or_fail(&node, &to, timeout_ms)?;
             let (wid, alias) = (target.wid, target.alias.clone());
             let outcome = node.ping(target, Duration::from_millis(timeout_ms));
@@ -81,8 +92,9 @@ pub fn run(command: Command) -> Result<(), AppError> {
             mode,
             peer,
             timeout_ms,
+            key,
         } => {
-            let node = spawn_node(peer.as_deref())?;
+            let node = spawn_node(peer.as_deref(), key.as_deref())?;
             let target = resolve_or_fail(&node, &to, timeout_ms)?;
             let wid = target.wid;
             let frame = text_frame(&text);
@@ -102,8 +114,9 @@ pub fn run(command: Command) -> Result<(), AppError> {
             path,
             peer,
             timeout_ms,
+            key,
         } => {
-            let node = spawn_node(peer.as_deref())?;
+            let node = spawn_node(peer.as_deref(), key.as_deref())?;
             let target = resolve_or_fail(&node, &to, timeout_ms)?;
             let name = file_name(&path);
             let outcome = send_file(&node, target, &path, &name);
@@ -118,13 +131,14 @@ pub fn run(command: Command) -> Result<(), AppError> {
             mode,
             peer,
             timeout_ms,
+            key,
         } => {
             if megs == 0 || megs > 12 {
                 return Err(AppError::Io(
                     "bench size must be between 1 and 12 MiB".into(),
                 ));
             }
-            let node = spawn_node(peer.as_deref())?;
+            let node = spawn_node(peer.as_deref(), key.as_deref())?;
             let target = resolve_or_fail(&node, &to, timeout_ms)?;
             let frame = bench_frame(megs as usize);
             let net_mode = to_mode(mode);
@@ -172,7 +186,7 @@ fn to_mode(mode: ModeArg) -> Mode {
     }
 }
 
-fn spawn_node(peer: Option<&str>) -> Result<Node, AppError> {
+fn spawn_node(peer: Option<&str>, key: Option<&str>) -> Result<Node, AppError> {
     let peer_addr = match peer {
         Some(text) => Some(
             text.parse::<SocketAddr>()
@@ -189,6 +203,7 @@ fn spawn_node(peer: Option<&str>) -> Result<Node, AppError> {
         discovery: false,
         hello_period: HELLO_PERIOD,
         link: None,
+        key: key.map(crypto::derive_key),
     })
     .map_err(|e| AppError::Io(format!("failed to start node: {e}")))
 }

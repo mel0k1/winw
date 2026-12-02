@@ -40,6 +40,8 @@ pub enum Command {
         hello_secs: u64,
         #[arg(long)]
         no_discovery: bool,
+        #[arg(long)]
+        key: Option<String>,
     },
     Ping {
         to: String,
@@ -47,6 +49,8 @@ pub enum Command {
         peer: Option<String>,
         #[arg(long, default_value_t = 3000)]
         timeout_ms: u64,
+        #[arg(long)]
+        key: Option<String>,
     },
     Send {
         to: String,
@@ -57,6 +61,8 @@ pub enum Command {
         peer: Option<String>,
         #[arg(long, default_value_t = 15000)]
         timeout_ms: u64,
+        #[arg(long)]
+        key: Option<String>,
     },
     File {
         to: String,
@@ -65,6 +71,8 @@ pub enum Command {
         peer: Option<String>,
         #[arg(long, default_value_t = 60000)]
         timeout_ms: u64,
+        #[arg(long)]
+        key: Option<String>,
     },
     Bench {
         to: String,
@@ -76,5 +84,7 @@ pub enum Command {
         peer: Option<String>,
         #[arg(long, default_value_t = 120000)]
         timeout_ms: u64,
+        #[arg(long)]
+        key: Option<String>,
     },
 }

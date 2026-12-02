@@ -18,6 +18,7 @@ pub fn run_node(
     peer: Option<String>,
     hello_secs: u64,
     discovery: bool,
+    key: Option<&str>,
 ) {
     let node_state = load_or_create(&state, alias.as_deref());
     let peer_addr = match peer.as_deref() {
@@ -38,7 +39,9 @@ pub fn run_node(
         discovery,
         hello_period: Duration::from_secs(hello_secs.max(1)),
         link: None,
+        key: key.map(winw_net::crypto::derive_key),
     };
+    let encrypted = builder.key.is_some();
     let discovery_enabled = builder.discovery;
     let node = match Node::start(clone_builder(&builder)) {
         Ok(node) => node,
@@ -70,6 +73,14 @@ pub fn run_node(
         "  discovery: {}",
         if discovery_enabled {
             "multicast 239.87.87.87:38787"
+        } else {
+            "off"
+        }
+    );
+    println!(
+        "  encryption: {}",
+        if encrypted {
+            "xchacha20-poly1305 on"
         } else {
             "off"
         }
@@ -122,6 +133,7 @@ fn clone_builder(builder: &NodeBuilder) -> NodeBuilder {
         discovery: builder.discovery,
         hello_period: builder.hello_period,
         link: None,
+        key: builder.key,
     }
 }
 

@@ -40,11 +40,11 @@ The binary lands in `target/release/winw`.
 The first command runs node alpha, the second runs beta. beta learns alpha's address through the bootstrap peer, after that nodes find each other on their own.
 
 ```bash
-cargo run --release -- node --alias alpha --port 38701
+cargo run --release -- node --alias alpha --port 38701 --key kotiki-2012
 ```
 
 ```bash
-cargo run --release -- node --alias beta --port 38702 --peer 127.0.0.1:38701
+cargo run --release -- node --alias beta --port 38702 --peer 127.0.0.1:38701 --key kotiki-2012
 ```
 
 Inside there is a REPL with the commands who, send, file, ping, bench, stats. One-shot commands work without a REPL:
@@ -96,11 +96,11 @@ A packet starts with a 22-byte header: the `WNW` magic, version, kind, flags, se
 
 ## what is missing
 
-No encryption, no cross-network routing. Nodes see each other inside one LAN or through an explicit address. Congestion control is rough: the window halves only on timeouts and acknowledgment gaps, with no RTT estimate. The bootstrap address accepts IPv4 only.
+No cross-network routing: nodes see each other inside one LAN or through an explicit address. Encryption uses a shared passphrase with no peer verification, no key rotation and no forward secrecy. Congestion control is rough: the window halves only on timeouts and acknowledgment gaps, with no RTT estimate. The bootstrap address accepts IPv4 only.
 
 ## plans
 
-- payload encryption
+- peer verification and key rotation on top of encryption
 - an RTT estimate and a window carried between messages instead of starting from scratch on every send
 - copy-free receive path
 

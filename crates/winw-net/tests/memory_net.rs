@@ -7,7 +7,13 @@ use winw_net::hub::MemoryHub;
 use winw_net::node::{Event, Mode, Node, NodeBuilder};
 use winw_net::table::PeerInfo;
 
-fn build(hub: &Arc<MemoryHub>, port: u16, alias: &str, peer: Option<SocketAddr>) -> Node {
+fn build(
+    hub: &Arc<MemoryHub>,
+    port: u16,
+    alias: &str,
+    peer: Option<SocketAddr>,
+    key: Option<&str>,
+) -> Node {
     Node::start(NodeBuilder {
         wid: Wid::random(),
         alias: alias.to_owned(),
@@ -16,6 +22,7 @@ fn build(hub: &Arc<MemoryHub>, port: u16, alias: &str, peer: Option<SocketAddr>)
         discovery: false,
         hello_period: Duration::from_millis(200),
         link: Some(Arc::new(hub.attach(port))),
+        key: key.map(winw_net::crypto::derive_key),
     })
     .expect("node starts")
 }
@@ -44,9 +51,9 @@ fn wait_peer(sender: &Node, other: &Node, timeout: Duration) -> PeerInfo {
 #[test]
 fn reliable_transfer_recovers_from_loss() {
     let hub = MemoryHub::new(30);
-    let a = build(&hub, 21001, "alpha", None);
+    let a = build(&hub, 21001, "alpha", None, None);
     let addr = a.data_addr().expect("memory addr");
-    let b = build(&hub, 21002, "beta", Some(addr));
+    let b = build(&hub, 21002, "beta", Some(addr), None);
     let target = wait_peer(&a, &b, Duration::from_secs(5));
     let payload: Vec<u8> = (0..250_000u32).map(|i| (i % 253) as u8).collect();
     a.send_message(target, &payload, Mode::Rely)
@@ -61,9 +68,9 @@ fn reliable_transfer_recovers_from_loss() {
 #[test]
 fn ping_pongs_over_memory_link() {
     let hub = MemoryHub::new(0);
-    let a = build(&hub, 21003, "alpha", None);
+    let a = build(&hub, 21003, "alpha", None, None);
     let addr = a.data_addr().expect("memory addr");
-    let b = build(&hub, 21004, "beta", Some(addr));
+    let b = build(&hub, 21004, "beta", Some(addr), None);
     let target = wait_peer(&a, &b, Duration::from_secs(5));
     let rtt = a.ping(target, Duration::from_secs(3)).expect("pong");
     assert!(rtt < Duration::from_secs(2));
@@ -74,8 +81,8 @@ fn ping_pongs_over_memory_link() {
 #[test]
 fn multicast_hello_discovers_peers_without_bootstrap() {
     let hub = MemoryHub::new(10);
-    let a = build(&hub, 21005, "alpha", None);
-    let b = build(&hub, 21006, "beta", None);
+    let a = build(&hub, 21005, "alpha", None, None);
+    let b = build(&hub, 21006, "beta", None, None);
     let found_b = wait_peer(&a, &b, Duration::from_secs(5));
     let found_a = wait_peer(&b, &a, Duration::from_secs(5));
     assert_eq!(found_b.wid, b.wid());
@@ -87,9 +94,9 @@ fn multicast_hello_discovers_peers_without_bootstrap() {
 #[test]
 fn reliable_multi_block_transfer_slides_window() {
     let hub = MemoryHub::new(20);
-    let a = build(&hub, 21009, "alpha", None);
+    let a = build(&hub, 21009, "alpha", None, None);
     let addr = a.data_addr().expect("memory addr");
-    let b = build(&hub, 21010, "beta", Some(addr));
+    let b = build(&hub, 21010, "beta", Some(addr), None);
     let target = wait_peer(&a, &b, Duration::from_secs(5));
     let payload: Vec<u8> = (0..4_800_000u32).map(|i| (i % 241) as u8).collect();
     a.send_message(target, &payload, Mode::Rely)
@@ -104,15 +111,58 @@ fn reliable_multi_block_transfer_slides_window() {
 #[test]
 fn fast_mode_delivers_on_clean_link() {
     let hub = MemoryHub::new(0);
-    let a = build(&hub, 21007, "alpha", None);
+    let a = build(&hub, 21007, "alpha", None, None);
     let addr = a.data_addr().expect("memory addr");
-    let b = build(&hub, 21008, "beta", Some(addr));
+    let b = build(&hub, 21008, "beta", Some(addr), None);
     let target = wait_peer(&a, &b, Duration::from_secs(5));
     let payload = b"winw fast lane".to_vec();
     a.send_message(target, &payload, Mode::Fast).expect("send");
     let (src, data) = wait_message(&b, Duration::from_secs(5));
     assert_eq!(src, a.wid());
     assert_eq!(data, payload);
+    a.shutdown();
+    b.shutdown();
+}
+
+#[test]
+fn encrypted_reliable_transfer_survives_loss() {
+    let hub = MemoryHub::new(20);
+    let a = build(&hub, 21011, "alpha", None, Some("kotiki 2012"));
+    let addr = a.data_addr().expect("memory addr");
+    let b = build(&hub, 21012, "beta", Some(addr), Some("kotiki 2012"));
+    let target = wait_peer(&a, &b, Duration::from_secs(5));
+    let payload: Vec<u8> = (0..1_000_000u32).map(|i| (i % 199) as u8).collect();
+    a.send_message(target, &payload, Mode::Rely)
+        .expect("encrypted rely survives loss");
+    let (src, data) = wait_message(&b, Duration::from_secs(15));
+    assert_eq!(src, a.wid());
+    assert_eq!(data, payload);
+    a.shutdown();
+    b.shutdown();
+}
+
+#[test]
+fn mismatched_keys_shed_fast_messages() {
+    let hub = MemoryHub::new(0);
+    let a = build(&hub, 21013, "alpha", None, Some("one key"));
+    let addr = a.data_addr().expect("memory addr");
+    let b = build(&hub, 21014, "beta", Some(addr), Some("another key"));
+    let target = wait_peer(&a, &b, Duration::from_secs(5));
+    a.send_message(target, b"peekaboo", Mode::Fast)
+        .expect("fast send accepted");
+    let mut dropped = true;
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < deadline {
+        match b.events().recv_timeout(Duration::from_millis(200)) {
+            Ok(Event::Message { .. }) => {
+                dropped = false;
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    assert!(dropped, "wrong-key payload must not reach the peer");
     a.shutdown();
     b.shutdown();
 }
