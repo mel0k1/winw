@@ -16,6 +16,8 @@ winw-net = { path = "crates/winw-net" }
 socket2 = { version = "0.5", features = ["all"] }
 chacha20poly1305 = "0.11"
 sha2 = "0.10"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
 
 [profile.release]
 lto = true

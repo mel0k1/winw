@@ -3,7 +3,7 @@ use std::fmt;
 use crate::wid::{Wid, WID_BYTES};
 
 pub const MAGIC: u16 = 0x574e;
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 pub const FLAG_RELY: u8 = 0x01;
 pub const HEADER_LEN: usize = 22;
 pub const MAX_DATAGRAM: usize = 1200;
@@ -11,6 +11,7 @@ pub const SEG_MAX: usize = 1024;
 pub const ALIAS_MAX: usize = 32;
 pub const HANDSHAKE_NONCE_LEN: usize = 16;
 pub const HANDSHAKE_AUTH_LEN: usize = 32;
+pub const HANDSHAKE_EPH_LEN: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -62,6 +63,7 @@ pub enum Body<'a> {
         alias: &'a str,
         nonce: [u8; HANDSHAKE_NONCE_LEN],
         auth: [u8; HANDSHAKE_AUTH_LEN],
+        eph: [u8; HANDSHAKE_EPH_LEN],
     },
     Ping,
     Pong,
@@ -161,7 +163,12 @@ impl Packet<'_> {
                 out.push(bitmap.len() as u8);
                 out.extend_from_slice(bitmap);
             }
-            Body::Hello { alias, nonce, auth } => {
+            Body::Hello {
+                alias,
+                nonce,
+                auth,
+                eph,
+            } => {
                 let bytes = alias.as_bytes();
                 if bytes.len() > ALIAS_MAX {
                     return Err(PacketError::BadAlias);
@@ -170,6 +177,7 @@ impl Packet<'_> {
                 out.extend_from_slice(bytes);
                 out.extend_from_slice(nonce);
                 out.extend_from_slice(auth);
+                out.extend_from_slice(eph);
             }
             Body::Ping | Body::Pong | Body::Bye => {}
         }
@@ -230,19 +238,25 @@ impl Packet<'_> {
             Kind::Hello => {
                 let alias_len = rest.first().copied().ok_or(PacketError::BadBody)? as usize;
                 let alias_end = 1 + alias_len;
-                let body_len = alias_end + HANDSHAKE_NONCE_LEN + HANDSHAKE_AUTH_LEN;
+                let body_len =
+                    alias_end + HANDSHAKE_NONCE_LEN + HANDSHAKE_AUTH_LEN + HANDSHAKE_EPH_LEN;
                 if alias_len > ALIAS_MAX || rest.len() < body_len {
                     return Err(PacketError::BadBody);
                 }
                 let mut nonce = [0u8; HANDSHAKE_NONCE_LEN];
                 nonce.copy_from_slice(&rest[alias_end..alias_end + HANDSHAKE_NONCE_LEN]);
                 let mut auth = [0u8; HANDSHAKE_AUTH_LEN];
-                auth.copy_from_slice(&rest[alias_end + HANDSHAKE_NONCE_LEN..body_len]);
+                auth.copy_from_slice(
+                    &rest[alias_end + HANDSHAKE_NONCE_LEN..body_len - HANDSHAKE_EPH_LEN],
+                );
+                let mut eph = [0u8; HANDSHAKE_EPH_LEN];
+                eph.copy_from_slice(&rest[body_len - HANDSHAKE_EPH_LEN..body_len]);
                 Body::Hello {
                     alias: std::str::from_utf8(&rest[1..alias_end])
                         .map_err(|_| PacketError::BadAlias)?,
                     nonce,
                     auth,
+                    eph,
                 }
             }
             Kind::Ping => Body::Ping,
@@ -313,6 +327,7 @@ mod tests {
                     alias,
                     nonce: [7; HANDSHAKE_NONCE_LEN],
                     auth: [9; HANDSHAKE_AUTH_LEN],
+                    eph: [11; HANDSHAKE_EPH_LEN],
                 },
             ),
             (Kind::Bye, Body::Bye),
@@ -371,6 +386,7 @@ mod tests {
                 alias: &alias,
                 nonce: [0; HANDSHAKE_NONCE_LEN],
                 auth: [0; HANDSHAKE_AUTH_LEN],
+                eph: [0; HANDSHAKE_EPH_LEN],
             },
         );
         assert_eq!(packet.encode_to_vec().unwrap_err(), PacketError::BadAlias);
@@ -410,6 +426,7 @@ mod tests {
                 alias: "a",
                 nonce: [0; HANDSHAKE_NONCE_LEN],
                 auth: [0; HANDSHAKE_AUTH_LEN],
+                eph: [0; HANDSHAKE_EPH_LEN],
             },
         );
         let bytes = packet.encode_to_vec().unwrap();

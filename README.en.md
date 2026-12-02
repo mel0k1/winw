@@ -114,11 +114,10 @@ A packet starts with a 22-byte header: the `WNW` magic, version, kind, flags, se
 
 ## what is missing
 
-No cross-network routing: nodes see each other inside one LAN or through an explicit address. Encryption uses a shared passphrase with peer verification and key rotation, but no forward secrecy. Congestion control is rough: the window halves only on silent blocks and repair-round gaps, without telling link load apart from host jitter. The bootstrap address accepts IPv4 only.
+No cross-network routing: nodes see each other inside one LAN or through an explicit address. Encryption trusts the shared passphrase: peer identity can be proven no stronger than phrase knowledge, and a leaked phrase lets an attacker pose as a peer in new sessions, though past traffic no longer decrypts from the phrase alone. Congestion control is rough: the window halves only on silent blocks and repair-round gaps, without telling link load apart from host jitter. The bootstrap address accepts IPv4 only.
 
 ## plans
 
-- forward secrecy
 - cross-network routing
 - compression
 

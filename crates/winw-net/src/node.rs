@@ -81,7 +81,10 @@ struct Shared {
     acks: Arc<Mutex<AckRegistry>>,
     pings: Arc<Mutex<HashMap<u32, Sender<Instant>>>>,
     flows: Arc<Mutex<HashMap<Wid, Flow>>>,
+    sessions: Arc<Mutex<HashMap<Wid, [u8; KEY_LEN]>>>,
     key: Option<[u8; KEY_LEN]>,
+    eph_sec: [u8; KEY_LEN],
+    eph_pub: [u8; KEY_LEN],
     events: Sender<Event>,
     running: Arc<AtomicBool>,
     seq: AtomicU32,
@@ -118,6 +121,7 @@ impl Node {
         };
         let (events_tx, events_rx) = channel::<Event>();
         let boot = Wid::random().as_bytes();
+        let (eph_sec, eph_pub) = crypto::eph_keypair();
         let shared = Arc::new(Shared {
             wid: builder.wid,
             alias: builder.alias.chars().take(ALIAS_MAX).collect(),
@@ -129,7 +133,10 @@ impl Node {
             acks: Arc::new(Mutex::new(HashMap::new())),
             pings: Arc::new(Mutex::new(HashMap::new())),
             flows: Arc::new(Mutex::new(HashMap::new())),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
             key: builder.key,
+            eph_sec,
+            eph_pub,
             events: events_tx,
             running: Arc::new(AtomicBool::new(true)),
             seq: AtomicU32::new(u32::from_be_bytes([boot[0], boot[1], boot[2], boot[3]])),
@@ -297,11 +304,17 @@ impl Node {
     ) {
         let plain = chunk::slice_seg(data, index);
         let payload = match &self.shared.key {
-            Some(key) => crypto::seal(
-                &crypto::rotated_key(key, crypto::epoch_of(crypto::now_secs())),
-                crypto::data_nonce(self.shared.wid, peer.wid, msg_id, index),
-                plain,
-            ),
+            Some(_) => {
+                let Some(session) = self.shared.sessions.lock().unwrap().get(&peer.wid).copied()
+                else {
+                    return;
+                };
+                crypto::seal(
+                    &crypto::rotated_key(&session, crypto::epoch_of(crypto::now_secs())),
+                    crypto::data_nonce(self.shared.wid, peer.wid, msg_id, index),
+                    plain,
+                )
+            }
             None => plain.to_vec(),
         };
         let packet = Packet::new(
@@ -668,6 +681,11 @@ fn sweeper_loop(shared: Arc<Shared>) {
             .lock()
             .unwrap()
             .retain(|wid, _| known.contains(wid));
+        shared
+            .sessions
+            .lock()
+            .unwrap()
+            .retain(|wid, _| known.contains(wid));
     }
 }
 
@@ -716,16 +734,27 @@ impl Shared {
     }
 
     fn handle_hello(&self, packet: &Packet<'_>, from: SocketAddr) {
-        let Body::Hello { alias, nonce, auth } = &packet.body else {
+        let Body::Hello {
+            alias,
+            nonce,
+            auth,
+            eph,
+        } = &packet.body
+        else {
             return;
         };
         if let Some(key) = &self.key {
-            let expected = crypto::hello_auth(key, packet.src, packet.dst, nonce, alias);
+            let expected = crypto::hello_auth(key, packet.src, packet.dst, nonce, alias, eph);
             let confirmed = crypto::auth_matches(&expected, auth)
                 && self.handshakes.lock().unwrap().admit(packet.src, nonce);
             if !confirmed {
                 return;
             }
+            let Some(session) = crypto::session_key(key, &self.eph_sec, eph, packet.src, self.wid)
+            else {
+                return;
+            };
+            self.sessions.lock().unwrap().insert(packet.src, session);
         }
         let alias = alias.chars().take(ALIAS_MAX).collect::<String>();
         let fresh = self
@@ -751,6 +780,7 @@ impl Shared {
                     alias: &self.alias,
                     nonce,
                     auth,
+                    eph: self.eph_pub,
                 },
             );
             self.send_packet(from, &reply);
@@ -777,9 +807,12 @@ impl Shared {
             return;
         }
         let plain = match &self.key {
-            Some(key) => {
+            Some(_) => {
+                let Some(session) = self.sessions.lock().unwrap().get(&packet.src).copied() else {
+                    return;
+                };
                 match crypto::open_rotated(
-                    key,
+                    &session,
                     crypto::data_nonce(packet.src, packet.dst, packet.seq, *seg_index),
                     payload,
                     crypto::now_secs(),
@@ -886,7 +919,7 @@ impl Shared {
     fn signed_hello(&self, to: Wid) -> ([u8; HANDSHAKE_NONCE_LEN], [u8; HANDSHAKE_AUTH_LEN]) {
         let nonce = crypto::handshake_nonce();
         let auth = match &self.key {
-            Some(key) => crypto::hello_auth(key, self.wid, to, &nonce, &self.alias),
+            Some(key) => crypto::hello_auth(key, self.wid, to, &nonce, &self.alias, &self.eph_pub),
             None => [0u8; HANDSHAKE_AUTH_LEN],
         };
         (nonce, auth)
@@ -904,6 +937,7 @@ impl Shared {
                 alias: &self.alias,
                 nonce,
                 auth,
+                eph: self.eph_pub,
             },
         );
         self.send_packet(to, &hello);

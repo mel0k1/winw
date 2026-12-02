@@ -1,5 +1,6 @@
+use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use winw_core::chunk::SEG_MAX;
@@ -9,6 +10,30 @@ use winw_net::hub::MemoryHub;
 use winw_net::link::Link;
 use winw_net::node::{Event, Mode, Node, NodeBuilder};
 use winw_net::table::PeerInfo;
+
+struct CapturingLink {
+    inner: Arc<dyn Link>,
+    captured: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl Link for CapturingLink {
+    fn send_to(&self, addr: SocketAddr, data: &[u8]) -> io::Result<()> {
+        self.captured.lock().unwrap().push(data.to_vec());
+        self.inner.send_to(addr, data)
+    }
+
+    fn recv_from(&self, data: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        self.inner.recv_from(data)
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.inner.set_read_timeout(timeout)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+}
 
 fn build(
     hub: &Arc<MemoryHub>,
@@ -212,6 +237,61 @@ fn oversized_segment_is_rejected() {
         "segment larger than {SEG_MAX} bytes must not reassemble"
     );
     a.shutdown();
+}
+
+#[test]
+fn stolen_passphrase_cannot_decrypt_captured_traffic() {
+    let hub = MemoryHub::new(0);
+    let captured: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let inner: Arc<dyn Link> = Arc::new(hub.attach(21026));
+    let wire = Arc::new(CapturingLink {
+        inner,
+        captured: captured.clone(),
+    });
+    let a = Node::start(NodeBuilder {
+        wid: Wid::random(),
+        alias: "alpha".to_owned(),
+        port: 21026,
+        peer: None,
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: Some(wire),
+        key: Some(winw_net::crypto::derive_key("kotiki 2012")),
+    })
+    .expect("node starts");
+    let addr = a.data_addr().expect("memory addr");
+    let b = build(&hub, 21027, "beta", Some(addr), Some("kotiki 2012"));
+    let target = wait_peer(&a, &b, Duration::from_secs(5));
+    let payload: Vec<u8> = (0..30_000u32).map(|i| (i % 199) as u8).collect();
+    a.send_message(target, &payload, Mode::Rely)
+        .expect("rely delivers");
+    let (src, data) = wait_message(&b, Duration::from_secs(10));
+    assert_eq!(src, a.wid());
+    assert_eq!(data, payload);
+    let pass_key = winw_net::crypto::derive_key("kotiki 2012");
+    let mut found_data = false;
+    for bytes in captured.lock().unwrap().iter() {
+        let packet = match Packet::decode(bytes) {
+            Ok(packet) => packet,
+            Err(_) => continue,
+        };
+        let Body::Data {
+            seg_index, payload, ..
+        } = &packet.body
+        else {
+            continue;
+        };
+        found_data = true;
+        let nonce = winw_net::crypto::data_nonce(packet.src, packet.dst, packet.seq, *seg_index);
+        assert!(
+            winw_net::crypto::open_rotated(&pass_key, nonce, payload, winw_net::crypto::now_secs())
+                .is_none(),
+            "passphrase holder must not decrypt session traffic"
+        );
+    }
+    assert!(found_data, "capture must hold data packets");
+    a.shutdown();
+    b.shutdown();
 }
 
 #[test]

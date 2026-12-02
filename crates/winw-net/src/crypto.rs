@@ -1,9 +1,11 @@
 use chacha20poly1305::aead::{Aead, AeadInOut, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use rand_core::OsRng;
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 use winw_core::packet::{HANDSHAKE_AUTH_LEN, HANDSHAKE_NONCE_LEN};
 use winw_core::wid::{Wid, WID_BYTES};
+use x25519_dalek::{PublicKey, StaticSecret};
 
 pub const KEY_LEN: usize = 32;
 pub const TAG_LEN: usize = 16;
@@ -12,6 +14,37 @@ pub const ROTATE_PERIOD_SECS: u64 = 600;
 
 pub fn derive_key(passphrase: &str) -> [u8; KEY_LEN] {
     Sha256::digest(passphrase.as_bytes()).into()
+}
+
+pub fn eph_keypair() -> ([u8; KEY_LEN], [u8; KEY_LEN]) {
+    let secret = StaticSecret::random_from_rng(OsRng);
+    let public = PublicKey::from(&secret);
+    (secret.to_bytes(), public.to_bytes())
+}
+
+pub fn session_key(
+    pass: &[u8; KEY_LEN],
+    own_secret: &[u8; KEY_LEN],
+    peer_public: &[u8; KEY_LEN],
+    a: Wid,
+    b: Wid,
+) -> Option<[u8; KEY_LEN]> {
+    let shared = x25519_dalek::x25519(*own_secret, *peer_public);
+    if shared == [0u8; KEY_LEN] {
+        return None;
+    }
+    let (lo, hi) = if a.as_bytes() <= b.as_bytes() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"winw-session-v1");
+    hasher.update(pass);
+    hasher.update(shared);
+    hasher.update(lo.as_bytes());
+    hasher.update(hi.as_bytes());
+    Some(hasher.finalize().into())
 }
 
 pub fn now_secs() -> u64 {
@@ -50,14 +83,16 @@ pub fn hello_auth(
     dst: Wid,
     nonce: &[u8; HANDSHAKE_NONCE_LEN],
     alias: &str,
+    eph: &[u8; KEY_LEN],
 ) -> [u8; HANDSHAKE_AUTH_LEN] {
     let mut hasher = Sha256::new();
     hasher.update(key);
-    hasher.update(b"winw-hello-v2");
+    hasher.update(b"winw-hello-v3");
     hasher.update(src.as_bytes());
     hasher.update(dst.as_bytes());
     hasher.update(nonce);
     hasher.update(alias.as_bytes());
+    hasher.update(eph);
     hasher.finalize().into()
 }
 
@@ -178,22 +213,74 @@ mod tests {
     }
 
     #[test]
-    fn hello_auth_binds_key_directions_nonce_and_alias() {
+    fn hello_auth_binds_key_directions_nonce_alias_and_eph() {
         let key = derive_key("kotiki");
         let nonce = [1u8; HANDSHAKE_NONCE_LEN];
         let src = Wid::from_bytes([1; WID_BYTES]);
         let dst = Wid::from_bytes([2; WID_BYTES]);
-        let tag = hello_auth(&key, src, dst, &nonce, "alpha");
-        assert_ne!(tag, hello_auth(&key, dst, src, &nonce, "alpha"));
-        assert_ne!(tag, hello_auth(&key, src, dst, &nonce, "beta"));
+        let eph = [5u8; KEY_LEN];
+        let tag = hello_auth(&key, src, dst, &nonce, "alpha", &eph);
+        assert_ne!(tag, hello_auth(&key, dst, src, &nonce, "alpha", &eph));
+        assert_ne!(tag, hello_auth(&key, src, dst, &nonce, "beta", &eph));
         let mut other_nonce = nonce;
         other_nonce[0] ^= 1;
-        assert_ne!(tag, hello_auth(&key, src, dst, &other_nonce, "alpha"));
+        assert_ne!(tag, hello_auth(&key, src, dst, &other_nonce, "alpha", &eph));
+        let mut other_eph = eph;
+        other_eph[0] ^= 1;
+        assert_ne!(tag, hello_auth(&key, src, dst, &nonce, "alpha", &other_eph));
         assert_ne!(
             tag,
-            hello_auth(&derive_key("other"), src, dst, &nonce, "alpha")
+            hello_auth(&derive_key("other"), src, dst, &nonce, "alpha", &eph)
         );
-        assert_eq!(tag, hello_auth(&key, src, dst, &nonce, "alpha"));
+        assert_eq!(tag, hello_auth(&key, src, dst, &nonce, "alpha", &eph));
+    }
+
+    #[test]
+    fn eph_keypairs_are_unique() {
+        let (sec_a, pub_a) = eph_keypair();
+        let (sec_b, pub_b) = eph_keypair();
+        assert_ne!(sec_a, sec_b);
+        assert_ne!(pub_a, pub_b);
+        assert_eq!(x25519_dalek::x25519(sec_a, pub_b).len(), KEY_LEN);
+    }
+
+    #[test]
+    fn session_key_is_symmetric_and_binds_participants() {
+        let pass = derive_key("kotiki");
+        let a = Wid::from_bytes([1; WID_BYTES]);
+        let b = Wid::from_bytes([2; WID_BYTES]);
+        let (sec_a, pub_a) = eph_keypair();
+        let (sec_b, pub_b) = eph_keypair();
+        let ab = session_key(&pass, &sec_a, &pub_b, a, b).expect("valid share");
+        let ba = session_key(&pass, &sec_b, &pub_a, b, a).expect("valid share");
+        assert_eq!(ab, ba);
+        assert_ne!(ab, pass);
+        let other_pass = derive_key("other");
+        assert_ne!(
+            ab,
+            session_key(&other_pass, &sec_a, &pub_b, a, b).expect("valid share")
+        );
+        let (_, pub_c) = eph_keypair();
+        assert_ne!(
+            ab,
+            session_key(&pass, &sec_a, &pub_c, a, b).expect("valid share")
+        );
+        let c = Wid::from_bytes([3; WID_BYTES]);
+        assert_ne!(
+            ab,
+            session_key(&pass, &sec_a, &pub_b, a, c).expect("valid share")
+        );
+    }
+
+    #[test]
+    fn zero_share_is_rejected() {
+        let pass = derive_key("kotiki");
+        let a = Wid::from_bytes([1; WID_BYTES]);
+        let b = Wid::from_bytes([2; WID_BYTES]);
+        let (sec_a, _) = eph_keypair();
+        let zero_public = [0u8; KEY_LEN];
+        assert_eq!(x25519_dalek::x25519(sec_a, zero_public), [0u8; KEY_LEN]);
+        assert!(session_key(&pass, &sec_a, &zero_public, a, b).is_none());
     }
 
     #[test]
