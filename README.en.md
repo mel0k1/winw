@@ -112,13 +112,13 @@ cargo run --release --example transport_bench -- tcp-send 127.0.0.1:27790 12
 
 A packet starts with a 22-byte header: the `WNW` magic, version, kind, flags, sender and receiver WIDs, message number. The body carries a data segment, an acknowledgment bitmap, an alias for hello, or nothing for ping. A message is LZ4-compressed whole, before segmentation, whenever the packed form comes out shorter: the compressed bit in the header tells the receiver to unpack the buffer after reassembly. The full byte layout lives in [docs/PROTOCOL.md](docs/PROTOCOL.md) (Russian for now).
 
+## relay
+
+A node started with `--relay` forwards packets addressed to others: clients with `--peer <relay addr>` meet across networks through it, and every conversation stays encrypted end to end - the relay passes foreign packets body-forward, holding no session keys for other pairs. A client behind NAT reaches the relay by address and keeps the hole open with periodic hellos. Forwarding rules and limitations (symmetric NAT, trusting the relay as a group member) live in [docs/PROTOCOL.md](docs/PROTOCOL.md) (Russian for now).
+
 ## what is missing
 
-No cross-network routing: nodes see each other inside one LAN or through an explicit address. Encryption trusts the shared passphrase: peer identity can be proven no stronger than phrase knowledge, and a leaked phrase lets an attacker pose as a peer in new sessions, though past traffic no longer decrypts from the phrase alone. Congestion control is rough: the window halves only on silent blocks and repair-round gaps, without telling link load apart from host jitter. The bootstrap address accepts IPv4 only.
-
-## plans
-
-- cross-network routing
+Encryption trusts the shared passphrase: peer identity can be proven no stronger than phrase knowledge, and a leaked phrase lets an attacker pose as a peer in new sessions, though past traffic no longer decrypts from the phrase alone. Routing is manual: a single explicit relay, with no path choice or relaying chains across several relays. Congestion control is rough: the window halves only on silent blocks and repair-round gaps, without telling link load apart from host jitter. The bootstrap address accepts IPv4 only.
 
 ## license
 

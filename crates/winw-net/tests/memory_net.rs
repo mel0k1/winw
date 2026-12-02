@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use winw_core::chunk::SEG_MAX;
 use winw_core::packet::{Body, Kind, Packet};
 use winw_core::wid::Wid;
-use winw_net::hub::MemoryHub;
+use winw_net::hub::{MemoryHub, MemoryLink};
 use winw_net::link::Link;
 use winw_net::node::{Event, Mode, Node, NodeBuilder};
 use winw_net::table::PeerInfo;
@@ -35,6 +35,39 @@ impl Link for CapturingLink {
     }
 }
 
+struct BridgedLink {
+    left: MemoryLink,
+    right: MemoryLink,
+}
+
+impl Link for BridgedLink {
+    fn send_to(&self, addr: SocketAddr, data: &[u8]) -> io::Result<()> {
+        self.left.send_to(addr, data)?;
+        self.right.send_to(addr, data)
+    }
+
+    fn recv_from(&self, data: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        loop {
+            if let Ok(item) = self.left.recv_from(data) {
+                return Ok(item);
+            }
+            if let Ok(item) = self.right.recv_from(data) {
+                return Ok(item);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.left.set_read_timeout(timeout)?;
+        self.right.set_read_timeout(timeout)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.left.local_addr()
+    }
+}
+
 fn build(
     hub: &Arc<MemoryHub>,
     port: u16,
@@ -51,6 +84,7 @@ fn build(
         hello_period: Duration::from_millis(200),
         link: Some(Arc::new(hub.attach(port))),
         key: key.map(winw_net::crypto::derive_key),
+        relay: false,
     })
     .expect("node starts")
 }
@@ -74,6 +108,69 @@ fn wait_peer(sender: &Node, other: &Node, timeout: Duration) -> PeerInfo {
     sender
         .wait_peer(other.wid(), timeout)
         .unwrap_or_else(|| panic!("{} not discovered", other.alias()))
+}
+
+fn relay_on_two_hubs(relay: bool) -> (Node, Node, Node) {
+    let left = MemoryHub::new(0);
+    let right = MemoryHub::new(0);
+    let left_link = left.attach(21046);
+    let right_link = right.attach(21047);
+    let right_addr = right_link.addr();
+    let r = Node::start(NodeBuilder {
+        wid: Wid::random(),
+        alias: "relay".to_owned(),
+        port: 21046,
+        peer: None,
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: Some(Arc::new(BridgedLink {
+            left: left_link,
+            right: right_link,
+        })),
+        key: Some(winw_net::crypto::derive_key("kotiki 2012")),
+        relay,
+    })
+    .expect("node starts");
+    let relay_addr = r.data_addr().expect("memory addr");
+    let a = build(&left, 21048, "alpha", Some(relay_addr), Some("kotiki 2012"));
+    let b = build(&right, 21049, "beta", Some(right_addr), Some("kotiki 2012"));
+    (r, a, b)
+}
+
+#[test]
+fn relay_bridges_two_networks() {
+    let (r, a, b) = relay_on_two_hubs(true);
+    wait_peer(&a, &r, Duration::from_secs(5));
+    wait_peer(&b, &r, Duration::from_secs(5));
+    let target = wait_peer(&a, &b, Duration::from_secs(5));
+    let payload: Vec<u8> = (0..30_000u32).map(|i| (i % 199) as u8).collect();
+    a.send_message(target, &payload, Mode::Rely)
+        .expect("rely delivers through relay");
+    let (src, data) = wait_message(&b, Duration::from_secs(10));
+    assert_eq!(src, a.wid());
+    assert_eq!(data, payload);
+    let back = wait_peer(&b, &a, Duration::from_secs(5));
+    b.send_message(back, b"via relay", Mode::Fast)
+        .expect("fast delivers through relay");
+    let (src, data) = wait_message(&a, Duration::from_secs(10));
+    assert_eq!(src, b.wid());
+    assert_eq!(data, b"via relay".to_vec());
+    a.shutdown();
+    b.shutdown();
+    r.shutdown();
+}
+
+#[test]
+fn without_relay_networks_stay_isolated() {
+    let (r, a, b) = relay_on_two_hubs(false);
+    wait_peer(&a, &r, Duration::from_secs(5));
+    wait_peer(&b, &r, Duration::from_secs(5));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(a.peers().len(), 1, "alpha must know only the relay");
+    assert_eq!(b.peers().len(), 1, "beta must know only the relay");
+    a.shutdown();
+    b.shutdown();
+    r.shutdown();
 }
 
 #[test]
@@ -257,6 +354,7 @@ fn stolen_passphrase_cannot_decrypt_captured_traffic() {
         hello_period: Duration::from_millis(200),
         link: Some(wire),
         key: Some(winw_net::crypto::derive_key("kotiki 2012")),
+        relay: false,
     })
     .expect("node starts");
     let addr = a.data_addr().expect("memory addr");
@@ -318,6 +416,7 @@ fn compressible_message_travels_shrunk() {
         hello_period: Duration::from_millis(200),
         link: Some(wire),
         key: Some(winw_net::crypto::derive_key("kotiki 2012")),
+        relay: false,
     })
     .expect("node starts");
     let addr = a.data_addr().expect("memory addr");

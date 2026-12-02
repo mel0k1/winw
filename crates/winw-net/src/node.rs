@@ -119,6 +119,7 @@ struct Shared {
     key: Option<[u8; KEY_LEN]>,
     eph_sec: [u8; KEY_LEN],
     eph_pub: [u8; KEY_LEN],
+    relay: bool,
     events: Sender<Event>,
     running: Arc<AtomicBool>,
     seq: AtomicU32,
@@ -135,6 +136,7 @@ pub struct NodeBuilder {
     pub hello_period: Duration,
     pub link: Option<Arc<dyn Link>>,
     pub key: Option<[u8; KEY_LEN]>,
+    pub relay: bool,
 }
 
 pub struct Node {
@@ -171,6 +173,7 @@ impl Node {
             key: builder.key,
             eph_sec,
             eph_pub,
+            relay: builder.relay,
             events: events_tx,
             running: Arc::new(AtomicBool::new(true)),
             seq: AtomicU32::new(u32::from_be_bytes([boot[0], boot[1], boot[2], boot[3]])),
@@ -730,6 +733,23 @@ impl Shared {
         if packet.src == self.wid {
             return;
         }
+        if self.relay && packet.dst != self.wid && packet.dst != Wid::BROADCAST {
+            if self.key.is_some() && !self.table.lock().unwrap().knows(packet.src) {
+                return;
+            }
+            if let Some(addr) = self
+                .table
+                .lock()
+                .unwrap()
+                .lookup(packet.dst)
+                .map(|peer| peer.addr)
+            {
+                if addr != from {
+                    let _ = self.data_link.send_to(addr, bytes);
+                }
+            }
+            return;
+        }
         if self.key.is_some()
             && packet.kind != Kind::Hello
             && !self.table.lock().unwrap().knows(packet.src)
@@ -737,7 +757,7 @@ impl Shared {
             return;
         }
         match packet.kind {
-            Kind::Hello => self.handle_hello(&packet, from),
+            Kind::Hello => self.handle_hello(bytes, &packet, from),
             Kind::Data => self.handle_data(&packet, from),
             Kind::Ack => self.handle_ack(&packet),
             Kind::Ping => {
@@ -765,7 +785,7 @@ impl Shared {
         }
     }
 
-    fn handle_hello(&self, packet: &Packet<'_>, from: SocketAddr) {
+    fn handle_hello(&self, bytes: &[u8], packet: &Packet<'_>, from: SocketAddr) {
         let Body::Hello {
             alias,
             nonce,
@@ -801,6 +821,20 @@ impl Shared {
             });
         }
         if packet.dst == Wid::BROADCAST {
+            if self.relay {
+                let targets: Vec<SocketAddr> = self
+                    .table
+                    .lock()
+                    .unwrap()
+                    .list()
+                    .iter()
+                    .map(|peer| peer.addr)
+                    .filter(|addr| *addr != from)
+                    .collect();
+                for addr in targets {
+                    let _ = self.data_link.send_to(addr, bytes);
+                }
+            }
             let (nonce, auth) = self.signed_hello(packet.src);
             let reply = Packet::new(
                 Kind::Hello,

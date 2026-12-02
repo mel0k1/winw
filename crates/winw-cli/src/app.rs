@@ -49,16 +49,18 @@ pub fn run(command: Command) -> Result<(), AppError> {
             hello_secs,
             no_discovery,
             key,
+            relay,
         } => {
-            repl::run_node(
+            repl::run_node(repl::NodeOptions {
                 alias,
                 port,
                 state,
                 peer,
                 hello_secs,
-                !no_discovery,
-                key.as_deref(),
-            );
+                discovery: !no_discovery,
+                key: key.as_deref(),
+                relay,
+            });
             Ok(())
         }
         Command::Id { state } => {
@@ -204,6 +206,7 @@ fn spawn_node(peer: Option<&str>, key: Option<&str>) -> Result<Node, AppError> {
         hello_period: HELLO_PERIOD,
         link: None,
         key: key.map(crypto::derive_key),
+        relay: false,
     })
     .map_err(|e| AppError::Io(format!("failed to start node: {e}")))
 }

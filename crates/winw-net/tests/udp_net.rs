@@ -29,6 +29,7 @@ fn two_real_nodes_over_udp() {
         hello_period: Duration::from_millis(200),
         link: None,
         key: None,
+        relay: false,
     })
     .expect("node a");
     let addr_a = a.data_addr().expect("bound addr");
@@ -41,6 +42,7 @@ fn two_real_nodes_over_udp() {
         hello_period: Duration::from_millis(200),
         link: None,
         key: None,
+        relay: false,
     })
     .expect("node b");
     let target = a

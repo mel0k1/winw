@@ -42,6 +42,8 @@ pub enum Command {
         no_discovery: bool,
         #[arg(long)]
         key: Option<String>,
+        #[arg(long)]
+        relay: bool,
     },
     Ping {
         to: String,

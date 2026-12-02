@@ -11,15 +11,28 @@ use winw_net::node::{Event, Mode, Node, NodeBuilder};
 use crate::common::{bench_frame, file_frame, resolve, text_frame};
 use crate::state::load_or_create;
 
-pub fn run_node(
-    alias: Option<String>,
-    port: u16,
-    state: PathBuf,
-    peer: Option<String>,
-    hello_secs: u64,
-    discovery: bool,
-    key: Option<&str>,
-) {
+pub struct NodeOptions<'a> {
+    pub alias: Option<String>,
+    pub port: u16,
+    pub state: PathBuf,
+    pub peer: Option<String>,
+    pub hello_secs: u64,
+    pub discovery: bool,
+    pub key: Option<&'a str>,
+    pub relay: bool,
+}
+
+pub fn run_node(options: NodeOptions<'_>) {
+    let NodeOptions {
+        alias,
+        port,
+        state,
+        peer,
+        hello_secs,
+        discovery,
+        key,
+        relay,
+    } = options;
     let node_state = load_or_create(&state, alias.as_deref());
     let peer_addr = match peer.as_deref() {
         Some(text) => match text.parse::<SocketAddr>() {
@@ -40,6 +53,7 @@ pub fn run_node(
         hello_period: Duration::from_secs(hello_secs.max(1)),
         link: None,
         key: key.map(winw_net::crypto::derive_key),
+        relay,
     };
     let encrypted = builder.key.is_some();
     let discovery_enabled = builder.discovery;
@@ -134,6 +148,7 @@ fn clone_builder(builder: &NodeBuilder) -> NodeBuilder {
         hello_period: builder.hello_period,
         link: None,
         key: builder.key,
+        relay: builder.relay,
     }
 }
 
