@@ -1,11 +1,20 @@
 use socket2::{Domain, Protocol, Socket, Type};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::time::Duration;
 
 pub const MULTICAST_GROUP: Ipv4Addr = Ipv4Addr::new(239, 87, 87, 87);
+pub const V6_MULTICAST_GROUP: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0x87, 0x8787);
 pub const DISCOVERY_PORT: u16 = 38787;
 pub const MULTICAST_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(MULTICAST_GROUP), DISCOVERY_PORT);
+
+pub fn multicast_addr(is_v6: bool) -> SocketAddr {
+    if is_v6 {
+        SocketAddr::new(IpAddr::V6(V6_MULTICAST_GROUP), DISCOVERY_PORT)
+    } else {
+        MULTICAST_ADDR
+    }
+}
 
 pub trait Link: Send + Sync + 'static {
     fn send_to(&self, addr: SocketAddr, data: &[u8]) -> io::Result<()>;
@@ -19,26 +28,40 @@ pub struct UdpLink {
 }
 
 impl UdpLink {
-    pub fn bind_data(port: u16) -> io::Result<Self> {
-        let socket = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))?;
-        socket.set_multicast_loop_v4(true).ok();
-        socket.set_multicast_ttl_v4(4).ok();
+    pub fn bind_data(host: IpAddr, port: u16) -> io::Result<Self> {
+        let socket = UdpSocket::bind(SocketAddr::new(host, port))?;
+        if host.is_ipv6() {
+            socket.set_multicast_loop_v6(true).ok();
+        } else {
+            socket.set_multicast_loop_v4(true).ok();
+            socket.set_multicast_ttl_v4(4).ok();
+        }
         Ok(UdpLink { socket })
     }
 
-    pub fn bind_discovery() -> io::Result<Self> {
-        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    pub fn bind_discovery(is_v6: bool) -> io::Result<Self> {
+        let domain = if is_v6 { Domain::IPV6 } else { Domain::IPV4 };
+        let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
         socket.set_reuse_address(true)?;
         #[cfg(unix)]
         socket.set_reuse_port(true).ok();
-        let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT));
+        let any = if is_v6 {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), DISCOVERY_PORT)
+        } else {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DISCOVERY_PORT)
+        };
         socket.bind(&any.into())?;
         socket.set_nonblocking(false)?;
         let socket = UdpSocket::from(socket);
-        socket
-            .join_multicast_v4(&MULTICAST_GROUP, &Ipv4Addr::UNSPECIFIED)
-            .ok();
-        socket.set_multicast_loop_v4(true).ok();
+        if is_v6 {
+            socket.join_multicast_v6(&V6_MULTICAST_GROUP, 0).ok();
+            socket.set_multicast_loop_v6(true).ok();
+        } else {
+            socket
+                .join_multicast_v4(&MULTICAST_GROUP, &Ipv4Addr::UNSPECIFIED)
+                .ok();
+            socket.set_multicast_loop_v4(true).ok();
+        }
         Ok(UdpLink { socket })
     }
 }

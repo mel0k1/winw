@@ -20,6 +20,7 @@ pub struct NodeOptions<'a> {
     pub discovery: bool,
     pub key: Option<&'a str>,
     pub ca: Option<&'a str>,
+    pub bind: Option<std::net::IpAddr>,
     pub relay: bool,
 }
 
@@ -33,6 +34,7 @@ pub fn run_node(options: NodeOptions<'_>) {
         discovery,
         key,
         ca,
+        bind,
         relay,
     } = options;
     let node_state = load_or_create(&state, alias.as_deref());
@@ -43,6 +45,7 @@ pub fn run_node(options: NodeOptions<'_>) {
             Err(_) => eprintln!("ignoring bad --peer value {text:?}, expected ip:port"),
         }
     }
+    let bind_addr = bind;
     let pki = match crate::app::pki_parts(ca, &node_state) {
         Ok(pki) => pki,
         Err(error) => {
@@ -62,6 +65,7 @@ pub fn run_node(options: NodeOptions<'_>) {
         ca: pki.ca,
         identity: pki.identity,
         cert: pki.cert,
+        bind: bind_addr,
         relay,
     };
     let encrypted = builder.key.is_some() || builder.ca.is_some();
@@ -161,6 +165,7 @@ fn clone_builder(builder: &NodeBuilder) -> NodeBuilder {
         ca: builder.ca,
         identity: builder.identity.clone(),
         cert: builder.cert,
+        bind: builder.bind,
         relay: builder.relay,
     }
 }

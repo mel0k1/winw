@@ -131,6 +131,7 @@ fn build(
         ca: None,
         identity: None,
         cert: None,
+        bind: None,
         relay: false,
     })
     .expect("node starts")
@@ -178,6 +179,7 @@ fn relay_on_two_hubs(relay: bool) -> (Node, Node, Node) {
         ca: None,
         identity: None,
         cert: None,
+        bind: None,
         relay,
     })
     .expect("node starts");
@@ -407,6 +409,7 @@ fn stolen_passphrase_cannot_decrypt_captured_traffic() {
         ca: None,
         identity: None,
         cert: None,
+        bind: None,
         relay: false,
     })
     .expect("node starts");
@@ -472,6 +475,7 @@ fn compressible_message_travels_shrunk() {
         ca: None,
         identity: None,
         cert: None,
+        bind: None,
         relay: false,
     })
     .expect("node starts");
@@ -525,6 +529,7 @@ fn direct_path_beats_relay() {
         ca: None,
         identity: None,
         cert: None,
+        bind: None,
         relay: true,
     })
     .expect("node starts");
@@ -547,6 +552,7 @@ fn direct_path_beats_relay() {
         ca: None,
         identity: None,
         cert: None,
+        bind: None,
         relay: false,
     })
     .expect("node starts");
@@ -601,6 +607,7 @@ fn rely_fails_over_between_relays() {
         ca: None,
         identity: None,
         cert: None,
+        bind: None,
         relay: true,
     })
     .expect("node starts");
@@ -620,6 +627,7 @@ fn rely_fails_over_between_relays() {
         ca: None,
         identity: None,
         cert: None,
+        bind: None,
         relay: true,
     })
     .expect("node starts");
@@ -639,6 +647,7 @@ fn rely_fails_over_between_relays() {
         ca: None,
         identity: None,
         cert: None,
+        bind: None,
         relay: false,
     })
     .expect("node starts");
@@ -654,6 +663,7 @@ fn rely_fails_over_between_relays() {
         ca: None,
         identity: None,
         cert: None,
+        bind: None,
         relay: false,
     })
     .expect("node starts");
@@ -710,6 +720,7 @@ fn pki_node(
         ca: Some(spec.ca_pub),
         identity: Some(spec.identity.clone()),
         cert: Some(cert),
+        bind: None,
         relay: false,
     })
     .expect("node starts")

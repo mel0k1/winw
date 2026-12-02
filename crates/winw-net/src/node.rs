@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::ErrorKind;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 
 use crate::crypto::{self, KEY_LEN};
-use crate::link::{Link, UdpLink, MULTICAST_ADDR};
+use crate::link::{Link, UdpLink};
 use crate::table::{NonceCache, PeerInfo, PeerTable};
 use winw_core::chunk::{self, Reassembler};
 use winw_core::packet::{Body, Kind, Packet, ALIAS_MAX, HANDSHAKE_AUTH_LEN, MAX_DATAGRAM};
@@ -124,6 +124,7 @@ struct Shared {
     eph_sec: [u8; KEY_LEN],
     eph_pub: [u8; KEY_LEN],
     gateways: Vec<SocketAddr>,
+    multicast: SocketAddr,
     relay: bool,
     events: Sender<Event>,
     running: Arc<AtomicBool>,
@@ -144,6 +145,7 @@ pub struct NodeBuilder {
     pub ca: Option<VerifyingKey>,
     pub identity: Option<SigningKey>,
     pub cert: Option<[u8; 64]>,
+    pub bind: Option<IpAddr>,
     pub relay: bool,
 }
 
@@ -154,12 +156,30 @@ pub struct Node {
 
 impl Node {
     pub fn start(builder: NodeBuilder) -> Result<Node, std::io::Error> {
+        let host = builder.bind.unwrap_or_else(|| {
+            builder
+                .peer
+                .first()
+                .map(|addr| addr.ip())
+                .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+        });
+        if let Some(mismatch) = builder
+            .peer
+            .iter()
+            .find(|addr| addr.is_ipv4() != host.is_ipv4())
+        {
+            return Err(std::io::Error::other(format!(
+                "bootstrap peer {mismatch} does not match the bind address family {host}; \
+                 pass --bind or use peers of one family"
+            )));
+        }
         let data_link: Arc<dyn Link> = match builder.link {
             Some(link) => link,
-            None => Arc::new(UdpLink::bind_data(builder.port)?),
+            None => Arc::new(UdpLink::bind_data(host, builder.port)?),
         };
+        let multicast = crate::link::multicast_addr(host.is_ipv6());
         let discovery_link: Option<Arc<dyn Link>> = if builder.discovery {
-            Some(Arc::new(UdpLink::bind_discovery()?))
+            Some(Arc::new(UdpLink::bind_discovery(host.is_ipv6())?))
         } else {
             None
         };
@@ -190,6 +210,7 @@ impl Node {
             eph_sec,
             eph_pub,
             gateways: builder.peer.clone(),
+            multicast,
             relay: builder.relay,
             events: events_tx,
             running: Arc::new(AtomicBool::new(true)),
@@ -224,7 +245,7 @@ impl Node {
                 .name("winw-sweeper".into())
                 .spawn(move || sweeper_loop(s))?;
         }
-        shared.send_hello(MULTICAST_ADDR);
+        shared.send_hello(shared.multicast);
         for peer in &shared.gateways {
             shared.send_hello(*peer);
         }
@@ -377,7 +398,7 @@ impl Node {
             0,
             Body::Bye,
         );
-        self.shared.send_packet(MULTICAST_ADDR, &bye);
+        self.shared.send_packet(self.shared.multicast, &bye);
         for peer in self.peers() {
             self.shared.send_packet(peer.addr, &bye);
         }
@@ -717,7 +738,7 @@ fn reader_loop(shared: Arc<Shared>, link: Arc<dyn Link>) {
 
 fn hello_loop(shared: Arc<Shared>, peers: Vec<SocketAddr>, period: Duration) {
     while shared.running.load(Ordering::Relaxed) {
-        shared.send_hello(MULTICAST_ADDR);
+        shared.send_hello(shared.multicast);
         let targets: Vec<SocketAddr> = shared
             .table
             .lock()

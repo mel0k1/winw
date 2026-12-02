@@ -55,6 +55,8 @@ pub enum Command {
         #[arg(long, conflicts_with = "key")]
         ca: Option<String>,
         #[arg(long)]
+        bind: Option<String>,
+        #[arg(long)]
         relay: bool,
     },
     Ping {
