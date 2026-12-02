@@ -19,7 +19,8 @@ pub const PARTIAL_TTL: Duration = Duration::from_secs(30);
 pub const RTO_INITIAL: Duration = Duration::from_millis(150);
 pub const RTO_MAX: Duration = Duration::from_secs(3);
 pub const BLOCK_DEADLINE: Duration = Duration::from_secs(30);
-pub const RELY_WINDOW: usize = 16;
+pub const RELY_WINDOW_MIN: usize = 8;
+pub const RELY_WINDOW_MAX: usize = 64;
 pub const ACK_COALESCE: Duration = Duration::from_millis(10);
 pub const PACING_BURST: usize = 128;
 pub const PACING_PAUSE: Duration = Duration::from_millis(1);
@@ -311,12 +312,13 @@ impl Node {
         }
         let deadline = Instant::now() + BLOCK_DEADLINE;
         let mut flights: Vec<BlockFlight> =
-            Vec::with_capacity(RELY_WINDOW.min(total_blocks as usize));
+            Vec::with_capacity(RELY_WINDOW_MIN.min(total_blocks as usize));
+        let mut cwnd = RELY_WINDOW_MIN;
         let mut launched = 0u16;
         let mut pace = 0usize;
         let mut outcome = Ok(());
         while outcome.is_ok() && (launched < total_blocks || !flights.is_empty()) {
-            while flights.len() < RELY_WINDOW && launched < total_blocks {
+            while flights.len() < cwnd && launched < total_blocks {
                 let flight = BlockFlight::new(launched, seg_count);
                 for seg in 0..flight.count {
                     self.paced_send_seg(
@@ -344,10 +346,13 @@ impl Node {
                 .map(|flight| flight.next_rto_at)
                 .min()
                 .unwrap_or(deadline);
+            let mut lost = false;
             match rx.recv_timeout(wait.saturating_duration_since(now)) {
                 Ok((block, bitmap)) => {
                     if let Some(flight) = flights.iter_mut().find(|f| f.block == block) {
-                        flight.note(bitmap);
+                        if flight.note(bitmap) {
+                            lost = true;
+                        }
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -362,12 +367,15 @@ impl Node {
                 if flight.complete() {
                     done.push(flight.block);
                 } else if now >= flight.next_rto_at {
+                    lost = true;
+                    flight.repair_round = true;
                     for seg in flight.missing() {
                         self.paced_send_seg(peer, msg_id, seg_count, seg, data, &mut pace);
                     }
                     flight.backoff();
                 }
             }
+            let gained = done.len();
             for block in done {
                 flights.retain(|flight| flight.block != block);
                 self.shared
@@ -376,6 +384,11 @@ impl Node {
                     .unwrap()
                     .remove(&(peer.wid, msg_id, block));
             }
+            cwnd = if lost {
+                (cwnd / 2).max(RELY_WINDOW_MIN)
+            } else {
+                (cwnd + gained).min(RELY_WINDOW_MAX)
+            };
         }
         self.shared
             .acks
@@ -409,6 +422,7 @@ struct BlockFlight {
     latest: Option<Vec<u8>>,
     rto: Duration,
     next_rto_at: Instant,
+    repair_round: bool,
 }
 
 impl BlockFlight {
@@ -420,6 +434,7 @@ impl BlockFlight {
             latest: None,
             rto: RTO_INITIAL,
             next_rto_at: Instant::now() + RTO_INITIAL,
+            repair_round: false,
         }
     }
 
@@ -436,7 +451,8 @@ impl BlockFlight {
         })
     }
 
-    fn note(&mut self, bitmap: Vec<u8>) {
+    fn note(&mut self, bitmap: Vec<u8>) -> bool {
+        let gapped = !chunk::missing_segments(&bitmap, self.start, self.count).is_empty();
         let improved = match &self.latest {
             Some(old) => acked_segs(&bitmap) > acked_segs(old),
             None => true,
@@ -446,6 +462,7 @@ impl BlockFlight {
             self.next_rto_at = Instant::now() + self.rto;
             self.latest = Some(bitmap);
         }
+        improved && gapped && self.repair_round
     }
 
     fn backoff(&mut self) {

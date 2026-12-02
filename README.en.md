@@ -84,11 +84,11 @@ RELY splits a message into 1024-byte segments and sends them in blocks of 256. T
 Measured on localhost inside one container, loss-free link:
 
 ```
-confirmed goodput: 4 MiB in 0.04s = 796.6 Mbps
-push rate, delivery not guaranteed: 4 MiB in 0.01s = 4026.2 Mbps
+confirmed goodput: 4 MiB in 0.04s = 812.0 Mbps
+push rate, delivery not guaranteed: 4 MiB in 0.01s = 4403.6 Mbps
 ```
 
-On a 20 ms RTT link (the rtt_bench example) RELY does 553.8 Mbps versus 88 Mbps before pipelining. RELY used to be capped by its send-block-then-wait scheme; now up to 16 blocks are in flight (RELY_WINDOW), acknowledgments are coalesced per block, and sends are paced 128 packets per millisecond. FAST is still capped by syscalls only. Real LAN numbers will differ.
+On a 20 ms RTT link (the rtt_bench example) RELY does 503.7 Mbps versus 88 Mbps before pipelining. RELY used to be capped by its send-block-then-wait scheme; now the window slides over blocks and breathes by AIMD rules: it starts at 8 blocks (RELY_WINDOW_MIN), gains one block per clean confirmation, peaks at 64 blocks (RELY_WINDOW_MAX) and halves on timeouts or gaps in acknowledgments. Acknowledgments are coalesced per block, sends are paced 128 packets per millisecond. FAST is still capped by syscalls only. Real LAN numbers will differ.
 
 ## protocol
 
@@ -96,12 +96,12 @@ A packet starts with a 22-byte header: the `WNW` magic, version, kind, flags, se
 
 ## what is missing
 
-No encryption, no cross-network routing, no congestion control. Nodes see each other inside one LAN or through an explicit address. RELY sends a whole block and repairs gaps on a timer, so wide pipes will beat it. The bootstrap address accepts IPv4 only.
+No encryption, no cross-network routing. Nodes see each other inside one LAN or through an explicit address. Congestion control is rough: the window halves only on timeouts and acknowledgment gaps, with no RTT estimate. The bootstrap address accepts IPv4 only.
 
 ## plans
 
-- sliding window instead of blocks, plus congestion control: block pipelining works now, but under loss a 16-block window can stall on a healthy link - real congestion control is the next step
 - payload encryption
+- an RTT estimate and a window carried between messages instead of starting from scratch on every send
 - copy-free receive path
 
 ## license
