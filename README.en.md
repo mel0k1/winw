@@ -90,6 +90,24 @@ push rate, delivery not guaranteed: 4 MiB in 0.01s = 4403.6 Mbps
 
 On a 20 ms RTT link (the rtt_bench example) RELY does 503.7 Mbps versus 88 Mbps before pipelining; repeated sends in the same process reach 566 Mbps because the window and the RTT estimate live between messages. The window slides over blocks and breathes by AIMD rules: it starts at 8 blocks (RELY_WINDOW_MIN), doubles on every clean round, peaks at 64 blocks (RELY_WINDOW_MAX) and halves to ssthresh on timeouts or acknowledgment gaps. RTT is tracked with an EWMA (srtt, rttvar); a block timeout equals srtt + 4 rttvar floored at 30 ms and capped at 3 seconds; a timeout on a block with visible progress only resends segments and never cuts the window. Flow state persists in the node: the next message to a peer starts from the achieved window, not from scratch. Acknowledgments are coalesced per block, the acknowledgment queue is drained fully before timeout scans, sends are paced 128 packets per millisecond. The receive path makes no extra copies: the packet is parsed straight from the socket buffer, decryption happens in place, and a segment lands in the reassembly buffer once. FAST is still capped by syscalls only. Real LAN numbers will differ.
 
+## neighbors in the same trade
+
+Same stand, 12 MiB over loopback, two runs:
+
+| transport | speed | guarantees |
+|---|---|---|
+| tcp | 57 500 Mbps | confirmation and order |
+| winw fast | 4 700 Mbps | no confirmations |
+| winw rely | 575 Mbps | confirmation and order |
+| bare udp at winw's pace | 820 Mbps | no confirmations, ~0.3% loss |
+
+Loopback is a memcpy benchmark: tcp copies data inside the kernel, on a real network its speed hits the channel width and the gap with winw shrinks. RELY is capped by send pacing - 128 packets per millisecond, bare udp shows the same ceiling, and on top comes the price of confirmations and reassembly - about 30%. FAST is not paced and is bounded by send syscalls only. The reference peers live in the example:
+
+```bash
+cargo run --release --example transport_bench -- tcp-recv 127.0.0.1:27790 12
+cargo run --release --example transport_bench -- tcp-send 127.0.0.1:27790 12
+```
+
 ## protocol
 
 A packet starts with a 22-byte header: the `WNW` magic, version, kind, flags, sender and receiver WIDs, message number. The body carries a data segment, an acknowledgment bitmap, an alias for hello, or nothing for ping. The full byte layout lives in [docs/PROTOCOL.md](docs/PROTOCOL.md) (Russian for now).
