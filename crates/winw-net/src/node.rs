@@ -426,7 +426,7 @@ impl BlockFlight {
     fn missing(&self) -> Vec<u16> {
         match &self.latest {
             Some(bitmap) => chunk::missing_segments(bitmap, self.start, self.count),
-            None => (0..self.count).collect(),
+            None => (self.start..self.start + self.count).collect(),
         }
     }
 

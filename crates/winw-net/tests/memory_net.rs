@@ -86,7 +86,7 @@ fn multicast_hello_discovers_peers_without_bootstrap() {
 
 #[test]
 fn reliable_multi_block_transfer_slides_window() {
-    let hub = MemoryHub::new(0);
+    let hub = MemoryHub::new(20);
     let a = build(&hub, 21009, "alpha", None);
     let addr = a.data_addr().expect("memory addr");
     let b = build(&hub, 21010, "beta", Some(addr));
