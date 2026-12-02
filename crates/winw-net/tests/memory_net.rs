@@ -282,7 +282,13 @@ fn stolen_passphrase_cannot_decrypt_captured_traffic() {
             continue;
         };
         found_data = true;
-        let nonce = winw_net::crypto::data_nonce(packet.src, packet.dst, packet.seq, *seg_index);
+        let nonce = winw_net::crypto::data_nonce(
+            packet.src,
+            packet.dst,
+            packet.seq,
+            *seg_index,
+            packet.compressed,
+        );
         assert!(
             winw_net::crypto::open_rotated(&pass_key, nonce, payload, winw_net::crypto::now_secs())
                 .is_none(),
@@ -290,6 +296,80 @@ fn stolen_passphrase_cannot_decrypt_captured_traffic() {
         );
     }
     assert!(found_data, "capture must hold data packets");
+    a.shutdown();
+    b.shutdown();
+}
+
+#[test]
+fn compressible_message_travels_shrunk() {
+    let hub = MemoryHub::new(0);
+    let captured: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let inner: Arc<dyn Link> = Arc::new(hub.attach(21036));
+    let wire = Arc::new(CapturingLink {
+        inner,
+        captured: captured.clone(),
+    });
+    let a = Node::start(NodeBuilder {
+        wid: Wid::random(),
+        alias: "alpha".to_owned(),
+        port: 21036,
+        peer: None,
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: Some(wire),
+        key: Some(winw_net::crypto::derive_key("kotiki 2012")),
+    })
+    .expect("node starts");
+    let addr = a.data_addr().expect("memory addr");
+    let b = build(&hub, 21037, "beta", Some(addr), Some("kotiki 2012"));
+    let target = wait_peer(&a, &b, Duration::from_secs(5));
+    let payload = vec![7u8; 50_000];
+    a.send_message(target, &payload, Mode::Rely)
+        .expect("rely delivers");
+    let (src, data) = wait_message(&b, Duration::from_secs(10));
+    assert_eq!(src, a.wid());
+    assert_eq!(data, payload);
+    let mut compressed_segs = 0;
+    let mut wire_bytes = 0;
+    for bytes in captured.lock().unwrap().iter() {
+        let packet = match Packet::decode(bytes) {
+            Ok(packet) => packet,
+            Err(_) => continue,
+        };
+        let Body::Data { payload, .. } = &packet.body else {
+            continue;
+        };
+        wire_bytes += payload.len();
+        assert!(
+            packet.compressed,
+            "compressible payload must travel compressed"
+        );
+        compressed_segs += 1;
+    }
+    assert!(compressed_segs > 0, "capture must hold data packets");
+    assert!(
+        wire_bytes < payload.len(),
+        "wire must carry fewer bytes than the payload"
+    );
+    a.shutdown();
+    b.shutdown();
+}
+
+#[test]
+fn random_message_travels_uncompressed() {
+    use rand_core::RngCore as _;
+    let hub = MemoryHub::new(0);
+    let a = build(&hub, 21038, "alpha", None, None);
+    let addr = a.data_addr().expect("memory addr");
+    let b = build(&hub, 21039, "beta", Some(addr), None);
+    let target = wait_peer(&a, &b, Duration::from_secs(5));
+    let mut payload = vec![0u8; 30_000];
+    rand_core::OsRng.fill_bytes(&mut payload);
+    a.send_message(target, &payload, Mode::Fast)
+        .expect("fast sends");
+    let (src, data) = wait_message(&b, Duration::from_secs(10));
+    assert_eq!(src, a.wid());
+    assert_eq!(data, payload);
     a.shutdown();
     b.shutdown();
 }

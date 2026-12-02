@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::ErrorKind;
@@ -28,6 +29,38 @@ pub const RELY_WINDOW_MAX: usize = 64;
 pub const ACK_COALESCE: Duration = Duration::from_millis(10);
 pub const PACING_BURST: usize = 128;
 pub const PACING_PAUSE: Duration = Duration::from_millis(1);
+pub const MESSAGE_COMPRESS_MIN: usize = 64;
+
+fn compress_message(data: &[u8]) -> (Cow<'_, [u8]>, bool) {
+    if data.len() < MESSAGE_COMPRESS_MIN {
+        return (Cow::Borrowed(data), false);
+    }
+    let packed = lz4_flex::compress_prepend_size(data);
+    if packed.len() < data.len() {
+        (Cow::Owned(packed), true)
+    } else {
+        (Cow::Borrowed(data), false)
+    }
+}
+
+fn decompress_message(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 4 {
+        return None;
+    }
+    let size = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    if size > chunk::MAX_SEGS * chunk::SEG_MAX {
+        return None;
+    }
+    lz4_flex::decompress_size_prepended(data).ok()
+}
+
+struct Wire<'a> {
+    peer: &'a PeerInfo,
+    msg_id: u32,
+    seg_count: u16,
+    data: &'a [u8],
+    compressed: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -66,6 +99,7 @@ struct Partial {
     seg_count: u16,
     last: Instant,
     ack_times: HashMap<u16, Instant>,
+    compressed: bool,
 }
 
 type AckRegistry = HashMap<(Wid, u32, u16), Sender<(u16, Vec<u8>)>>;
@@ -260,20 +294,31 @@ impl Node {
     }
 
     pub fn send_message(&self, peer: PeerInfo, data: &[u8], mode: Mode) -> Result<(), NetError> {
-        let segs = chunk::seg_count(data.len());
+        if chunk::seg_count(data.len()) > chunk::MAX_SEGS {
+            return Err(NetError::TooBig);
+        }
+        let (payload, compressed) = compress_message(data);
+        let segs = chunk::seg_count(payload.len());
         if segs > chunk::MAX_SEGS || segs > u16::MAX as usize {
             return Err(NetError::TooBig);
         }
         let seg_count = segs as u16;
         let msg_id = self.shared.seq.fetch_add(1, Ordering::Relaxed);
+        let wire = Wire {
+            peer: &peer,
+            msg_id,
+            seg_count,
+            data: &payload,
+            compressed,
+        };
         match mode {
             Mode::Fast => {
                 for index in 0..seg_count {
-                    self.send_seg(&peer, msg_id, seg_count, index, data, false);
+                    self.send_seg(&wire, index, false);
                 }
                 Ok(())
             }
-            Mode::Rely => self.send_reliable(&peer, msg_id, data, seg_count),
+            Mode::Rely => self.send_reliable(&wire),
         }
     }
 
@@ -293,52 +338,54 @@ impl Node {
         }
     }
 
-    fn send_seg(
-        &self,
-        peer: &PeerInfo,
-        msg_id: u32,
-        seg_count: u16,
-        index: u16,
-        data: &[u8],
-        rely: bool,
-    ) {
-        let plain = chunk::slice_seg(data, index);
+    fn send_seg(&self, wire: &Wire, index: u16, rely: bool) {
+        let plain = chunk::slice_seg(wire.data, index);
         let payload = match &self.shared.key {
             Some(_) => {
-                let Some(session) = self.shared.sessions.lock().unwrap().get(&peer.wid).copied()
+                let Some(session) = self
+                    .shared
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .get(&wire.peer.wid)
+                    .copied()
                 else {
                     return;
                 };
                 crypto::seal(
                     &crypto::rotated_key(&session, crypto::epoch_of(crypto::now_secs())),
-                    crypto::data_nonce(self.shared.wid, peer.wid, msg_id, index),
+                    crypto::data_nonce(
+                        self.shared.wid,
+                        wire.peer.wid,
+                        wire.msg_id,
+                        index,
+                        wire.compressed,
+                    ),
                     plain,
                 )
             }
             None => plain.to_vec(),
         };
-        let packet = Packet::new(
+        let mut packet = Packet::new(
             Kind::Data,
             rely,
             self.shared.wid,
-            peer.wid,
-            msg_id,
+            wire.peer.wid,
+            wire.msg_id,
             Body::Data {
                 seg_index: index,
-                seg_count,
+                seg_count: wire.seg_count,
                 payload: &payload,
             },
         );
-        self.shared.send_packet(peer.addr, &packet);
+        packet.compressed = wire.compressed;
+        self.shared.send_packet(wire.peer.addr, &packet);
     }
 
-    fn send_reliable(
-        &self,
-        peer: &PeerInfo,
-        msg_id: u32,
-        data: &[u8],
-        seg_count: u16,
-    ) -> Result<(), NetError> {
+    fn send_reliable(&self, wire: &Wire) -> Result<(), NetError> {
+        let peer = wire.peer;
+        let msg_id = wire.msg_id;
+        let seg_count = wire.seg_count;
         let total_blocks = chunk::blocks(seg_count);
         let (tx, rx) = channel::<(u16, Vec<u8>)>();
         {
@@ -364,14 +411,7 @@ impl Node {
             while flights.len() < flow.cwnd && launched < total_blocks {
                 let flight = BlockFlight::new(launched, seg_count, flow.rto());
                 for seg in 0..flight.count {
-                    self.paced_send_seg(
-                        peer,
-                        msg_id,
-                        seg_count,
-                        flight.start + seg,
-                        data,
-                        &mut pace,
-                    );
+                    self.paced_send_seg(wire, flight.start + seg, &mut pace);
                 }
                 flights.push(flight);
                 launched += 1;
@@ -425,7 +465,7 @@ impl Node {
                     }
                     flight.repair_round = true;
                     for seg in flight.missing() {
-                        self.paced_send_seg(peer, msg_id, seg_count, seg, data, &mut pace);
+                        self.paced_send_seg(wire, seg, &mut pace);
                     }
                     flight.backoff();
                 }
@@ -454,16 +494,8 @@ impl Node {
         outcome
     }
 
-    fn paced_send_seg(
-        &self,
-        peer: &PeerInfo,
-        msg_id: u32,
-        seg_count: u16,
-        seg: u16,
-        data: &[u8],
-        pace: &mut usize,
-    ) {
-        self.send_seg(peer, msg_id, seg_count, seg, data, true);
+    fn paced_send_seg(&self, wire: &Wire, seg: u16, pace: &mut usize) {
+        self.send_seg(wire, seg, true);
         *pace += 1;
         if *pace % PACING_BURST == 0 {
             std::thread::sleep(PACING_PAUSE);
@@ -813,7 +845,13 @@ impl Shared {
                 };
                 match crypto::open_rotated(
                     &session,
-                    crypto::data_nonce(packet.src, packet.dst, packet.seq, *seg_index),
+                    crypto::data_nonce(
+                        packet.src,
+                        packet.dst,
+                        packet.seq,
+                        *seg_index,
+                        packet.compressed,
+                    ),
                     payload,
                     crypto::now_secs(),
                 ) {
@@ -841,6 +879,7 @@ impl Shared {
                 seg_count: *seg_count,
                 last: Instant::now(),
                 ack_times: HashMap::new(),
+                compressed: packet.compressed,
             });
             if entry.seg_count != *seg_count {
                 None
@@ -864,13 +903,14 @@ impl Shared {
                 } else {
                     None
                 };
+                let compressed = entry.compressed;
                 if done.is_some() {
                     partials.remove(&key);
                 }
-                Some((done, ack))
+                Some((done, ack, compressed))
             }
         };
-        if let Some((done, ack)) = outcome {
+        if let Some((done, ack, compressed)) = outcome {
             if let Some(bitmap) = ack {
                 self.send_ack(from, packet.src, packet.seq, block, bitmap);
             }
@@ -879,10 +919,17 @@ impl Shared {
                     .lock()
                     .unwrap()
                     .insert((packet.src, packet.seq), Instant::now());
-                let _ = self.events.send(Event::Message {
-                    src: packet.src,
-                    data,
-                });
+                let decoded = if compressed {
+                    decompress_message(&data)
+                } else {
+                    Some(data)
+                };
+                if let Some(data) = decoded {
+                    let _ = self.events.send(Event::Message {
+                        src: packet.src,
+                        data,
+                    });
+                }
             }
         }
     }
@@ -954,6 +1001,32 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compression_roundtrips_and_skips_when_bigger() {
+        use rand_core::RngCore as _;
+        let text = vec![b'a'; 5000];
+        let (payload, compressed) = compress_message(&text);
+        assert!(compressed);
+        assert!(payload.len() < text.len());
+        assert_eq!(decompress_message(&payload).expect("decompresses"), text);
+        let mut random = vec![0u8; 5000];
+        rand_core::OsRng.fill_bytes(&mut random);
+        let (_, compressed) = compress_message(&random);
+        assert!(!compressed);
+        let (_, compressed) = compress_message(b"tiny");
+        assert!(!compressed);
+    }
+
+    #[test]
+    fn decompress_rejects_bombs_and_junk() {
+        let mut bomb = Vec::new();
+        bomb.extend_from_slice(&u32::MAX.to_le_bytes());
+        bomb.extend_from_slice(&[0u8; 16]);
+        assert!(decompress_message(&bomb).is_none());
+        assert!(decompress_message(&[1, 2, 3]).is_none());
+        assert!(decompress_message(&[0xff; 64]).is_none());
+    }
 
     #[test]
     fn flow_tracks_rtt_and_bounds_rto() {

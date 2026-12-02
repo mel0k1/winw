@@ -3,8 +3,9 @@ use std::fmt;
 use crate::wid::{Wid, WID_BYTES};
 
 pub const MAGIC: u16 = 0x574e;
-pub const VERSION: u8 = 3;
+pub const VERSION: u8 = 4;
 pub const FLAG_RELY: u8 = 0x01;
+pub const FLAG_COMPRESSED: u8 = 0x02;
 pub const HEADER_LEN: usize = 22;
 pub const MAX_DATAGRAM: usize = 1200;
 pub const SEG_MAX: usize = 1024;
@@ -74,6 +75,7 @@ pub enum Body<'a> {
 pub struct Packet<'a> {
     pub kind: Kind,
     pub rely: bool,
+    pub compressed: bool,
     pub src: Wid,
     pub dst: Wid,
     pub seq: u32,
@@ -120,6 +122,7 @@ impl Packet<'_> {
         Packet {
             kind,
             rely,
+            compressed: false,
             src,
             dst,
             seq,
@@ -136,6 +139,9 @@ impl Packet<'_> {
         let mut flags = 0u8;
         if self.rely {
             flags |= FLAG_RELY;
+        }
+        if self.compressed {
+            flags |= FLAG_COMPRESSED;
         }
         out.push(flags);
         out.push(0);
@@ -205,6 +211,7 @@ impl Packet<'_> {
         }
         let kind = Kind::from_code(buf[3]).ok_or(PacketError::BadKind)?;
         let rely = buf[4] & FLAG_RELY != 0;
+        let compressed = buf[4] & FLAG_COMPRESSED != 0;
         let mut src = [0u8; WID_BYTES];
         src.copy_from_slice(&buf[6..12]);
         let mut dst = [0u8; WID_BYTES];
@@ -266,6 +273,7 @@ impl Packet<'_> {
         Ok(Packet {
             kind,
             rely,
+            compressed,
             src: Wid::from_bytes(src),
             dst: Wid::from_bytes(dst),
             seq,

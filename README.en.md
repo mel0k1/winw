@@ -110,7 +110,7 @@ cargo run --release --example transport_bench -- tcp-send 127.0.0.1:27790 12
 
 ## protocol
 
-A packet starts with a 22-byte header: the `WNW` magic, version, kind, flags, sender and receiver WIDs, message number. The body carries a data segment, an acknowledgment bitmap, an alias for hello, or nothing for ping. The full byte layout lives in [docs/PROTOCOL.md](docs/PROTOCOL.md) (Russian for now).
+A packet starts with a 22-byte header: the `WNW` magic, version, kind, flags, sender and receiver WIDs, message number. The body carries a data segment, an acknowledgment bitmap, an alias for hello, or nothing for ping. A message is LZ4-compressed whole, before segmentation, whenever the packed form comes out shorter: the compressed bit in the header tells the receiver to unpack the buffer after reassembly. The full byte layout lives in [docs/PROTOCOL.md](docs/PROTOCOL.md) (Russian for now).
 
 ## what is missing
 
@@ -119,7 +119,6 @@ No cross-network routing: nodes see each other inside one LAN or through an expl
 ## plans
 
 - cross-network routing
-- compression
 
 ## license
 

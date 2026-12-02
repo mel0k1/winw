@@ -107,12 +107,13 @@ pub fn auth_matches(
     diff == 0
 }
 
-pub fn data_nonce(src: Wid, dst: Wid, seq: u32, seg: u16) -> XNonce {
+pub fn data_nonce(src: Wid, dst: Wid, seq: u32, seg: u16, compressed: bool) -> XNonce {
     let mut bytes = [0u8; NONCE_LEN];
     bytes[..WID_BYTES].copy_from_slice(&src.as_bytes());
     bytes[WID_BYTES..WID_BYTES * 2].copy_from_slice(&dst.as_bytes());
     bytes[WID_BYTES * 2..WID_BYTES * 2 + 4].copy_from_slice(&seq.to_be_bytes());
     bytes[WID_BYTES * 2 + 4..WID_BYTES * 2 + 6].copy_from_slice(&seg.to_be_bytes());
+    bytes[22] = compressed as u8;
     XNonce::from(bytes)
 }
 
@@ -152,7 +153,7 @@ mod tests {
     #[test]
     fn seal_open_roundtrip() {
         let key = derive_key("kotiki");
-        let nonce = data_nonce(Wid::random(), Wid::random(), 7, 3);
+        let nonce = data_nonce(Wid::random(), Wid::random(), 7, 3, false);
         let sealed = seal(&key, nonce, b"winw secret payload");
         assert_eq!(sealed.len(), 19 + TAG_LEN);
         let mut buf = sealed;
@@ -164,7 +165,7 @@ mod tests {
     fn wrong_key_fails_to_open() {
         let key = derive_key("right");
         let other = derive_key("wrong");
-        let nonce = data_nonce(Wid::random(), Wid::random(), 1, 0);
+        let nonce = data_nonce(Wid::random(), Wid::random(), 1, 0, false);
         let sealed = seal(&key, nonce, b"data");
         let mut buf = sealed;
         assert!(!open_in_place(&other, nonce, &mut buf));
@@ -174,12 +175,14 @@ mod tests {
     fn nonce_binds_packet_fields() {
         let src = Wid::from_bytes([1; WID_BYTES]);
         let dst = Wid::from_bytes([2; WID_BYTES]);
-        let a = data_nonce(src, dst, 5, 9);
-        let b = data_nonce(src, dst, 5, 10);
-        let c = data_nonce(dst, src, 5, 9);
+        let a = data_nonce(src, dst, 5, 9, false);
+        let b = data_nonce(src, dst, 5, 10, false);
+        let c = data_nonce(dst, src, 5, 9, false);
+        let d = data_nonce(src, dst, 5, 9, true);
         assert_ne!(a, b);
         assert_ne!(a, c);
-        assert_eq!(a, data_nonce(src, dst, 5, 9));
+        assert_ne!(a, d);
+        assert_eq!(a, data_nonce(src, dst, 5, 9, false));
     }
 
     #[test]
@@ -197,7 +200,7 @@ mod tests {
         let base = derive_key("kotiki");
         let secs = 25 * ROTATE_PERIOD_SECS + 11;
         let epoch = epoch_of(secs);
-        let nonce = data_nonce(Wid::random(), Wid::random(), 3, 1);
+        let nonce = data_nonce(Wid::random(), Wid::random(), 3, 1, false);
         let current = seal(&rotated_key(&base, epoch), nonce, b"fresh");
         assert_eq!(
             open_rotated(&base, nonce, &current, secs).as_deref(),
