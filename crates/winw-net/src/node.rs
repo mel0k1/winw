@@ -9,9 +9,11 @@ use std::time::{Duration, Instant};
 
 use crate::crypto::{self, KEY_LEN};
 use crate::link::{Link, UdpLink, MULTICAST_ADDR};
-use crate::table::{PeerInfo, PeerTable};
+use crate::table::{NonceCache, PeerInfo, PeerTable};
 use winw_core::chunk::{self, Reassembler};
-use winw_core::packet::{Body, Kind, Packet, ALIAS_MAX, MAX_DATAGRAM};
+use winw_core::packet::{
+    Body, Kind, Packet, ALIAS_MAX, HANDSHAKE_AUTH_LEN, HANDSHAKE_NONCE_LEN, MAX_DATAGRAM,
+};
 use winw_core::wid::Wid;
 
 pub const HELLO_PERIOD: Duration = Duration::from_secs(3);
@@ -73,6 +75,7 @@ struct Shared {
     alias: String,
     data_link: Arc<dyn Link>,
     table: Arc<Mutex<PeerTable>>,
+    handshakes: Arc<Mutex<NonceCache>>,
     partial: Arc<Mutex<HashMap<(Wid, u32), Partial>>>,
     delivered: Arc<Mutex<HashMap<(Wid, u32), Instant>>>,
     acks: Arc<Mutex<AckRegistry>>,
@@ -114,11 +117,13 @@ impl Node {
             None
         };
         let (events_tx, events_rx) = channel::<Event>();
+        let boot = Wid::random().as_bytes();
         let shared = Arc::new(Shared {
             wid: builder.wid,
             alias: builder.alias.chars().take(ALIAS_MAX).collect(),
             data_link,
             table: Arc::new(Mutex::new(PeerTable::default())),
+            handshakes: Arc::new(Mutex::new(NonceCache::default())),
             partial: Arc::new(Mutex::new(HashMap::new())),
             delivered: Arc::new(Mutex::new(HashMap::new())),
             acks: Arc::new(Mutex::new(HashMap::new())),
@@ -127,7 +132,7 @@ impl Node {
             key: builder.key,
             events: events_tx,
             running: Arc::new(AtomicBool::new(true)),
-            seq: AtomicU32::new(1),
+            seq: AtomicU32::new(u32::from_be_bytes([boot[0], boot[1], boot[2], boot[3]])),
             tx_bytes: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
         });
@@ -291,9 +296,9 @@ impl Node {
         rely: bool,
     ) {
         let plain = chunk::slice_seg(data, index);
-        let payload = match self.shared.key {
+        let payload = match &self.shared.key {
             Some(key) => crypto::seal(
-                &key,
+                &crypto::rotated_key(key, crypto::epoch_of(crypto::now_secs())),
                 crypto::data_nonce(self.shared.wid, peer.wid, msg_id, index),
                 plain,
             ),
@@ -308,7 +313,7 @@ impl Node {
             Body::Data {
                 seg_index: index,
                 seg_count,
-                payload,
+                payload: &payload,
             },
         );
         self.shared.send_packet(peer.addr, &packet);
@@ -662,6 +667,12 @@ impl Shared {
         if packet.src == self.wid {
             return;
         }
+        if self.key.is_some()
+            && packet.kind != Kind::Hello
+            && !self.table.lock().unwrap().knows(packet.src)
+        {
+            return;
+        }
         match packet.kind {
             Kind::Hello => self.handle_hello(&packet, from),
             Kind::Data => self.handle_data(&packet, from),
@@ -691,10 +702,18 @@ impl Shared {
         }
     }
 
-    fn handle_hello(&self, packet: &Packet, from: SocketAddr) {
-        let Body::Hello { alias } = &packet.body else {
+    fn handle_hello(&self, packet: &Packet<'_>, from: SocketAddr) {
+        let Body::Hello { alias, nonce, auth } = &packet.body else {
             return;
         };
+        if let Some(key) = &self.key {
+            let expected = crypto::hello_auth(key, packet.src, packet.dst, nonce, alias);
+            let confirmed = crypto::auth_matches(&expected, auth)
+                && self.handshakes.lock().unwrap().admit(packet.src, nonce);
+            if !confirmed {
+                return;
+            }
+        }
         let alias = alias.chars().take(ALIAS_MAX).collect::<String>();
         let fresh = self
             .table
@@ -708,6 +727,7 @@ impl Shared {
             });
         }
         if packet.dst == Wid::BROADCAST {
+            let (nonce, auth) = self.signed_hello(packet.src);
             let reply = Packet::new(
                 Kind::Hello,
                 false,
@@ -715,14 +735,16 @@ impl Shared {
                 packet.src,
                 0,
                 Body::Hello {
-                    alias: self.alias.clone(),
+                    alias: &self.alias,
+                    nonce,
+                    auth,
                 },
             );
             self.send_packet(from, &reply);
         }
     }
 
-    fn handle_data(&self, packet: &Packet, from: SocketAddr) {
+    fn handle_data(&self, packet: &Packet<'_>, from: SocketAddr) {
         let Body::Data {
             seg_index,
             seg_count,
@@ -734,16 +756,19 @@ impl Shared {
         if *seg_count == 0 || *seg_count as usize > chunk::MAX_SEGS {
             return;
         }
-        let payload = match self.key {
-            Some(key) => match crypto::open(
-                &key,
-                crypto::data_nonce(packet.src, packet.dst, packet.seq, *seg_index),
-                payload,
-            ) {
-                Some(plain) => plain,
-                None => return,
-            },
-            None => payload.clone(),
+        let plain = match &self.key {
+            Some(key) => {
+                match crypto::open_rotated(
+                    key,
+                    crypto::data_nonce(packet.src, packet.dst, packet.seq, *seg_index),
+                    payload,
+                    crypto::now_secs(),
+                ) {
+                    Some(plain) => plain,
+                    None => return,
+                }
+            }
+            None => payload.to_vec(),
         };
         let block = chunk::block_index(*seg_index);
         let start = chunk::block_start(block);
@@ -752,7 +777,7 @@ impl Shared {
         if self.delivered.lock().unwrap().contains_key(&key) {
             if packet.rely {
                 let bitmap = chunk::bitmap(|_| true, start, count);
-                self.send_ack(from, packet, block, bitmap);
+                self.send_ack(from, packet.src, packet.seq, block, bitmap);
             }
             return;
         }
@@ -768,7 +793,7 @@ impl Shared {
                 None
             } else {
                 entry.last = Instant::now();
-                entry.reassembler.insert(*seg_index, payload);
+                entry.reassembler.insert(*seg_index, plain);
                 let done = entry.reassembler.complete();
                 let ack = if packet.rely {
                     let bitmap = chunk::bitmap(|i| entry.reassembler.has(i), start, count);
@@ -794,7 +819,7 @@ impl Shared {
         };
         if let Some((done, ack)) = outcome {
             if let Some(bitmap) = ack {
-                self.send_ack(from, packet, block, bitmap);
+                self.send_ack(from, packet.src, packet.seq, block, bitmap);
             }
             if let Some(data) = done {
                 self.delivered
@@ -809,22 +834,22 @@ impl Shared {
         }
     }
 
-    fn send_ack(&self, to: SocketAddr, packet: &Packet, block: u16, bitmap: Vec<u8>) {
+    fn send_ack(&self, to: SocketAddr, src: Wid, seq: u32, block: u16, bitmap: Vec<u8>) {
         let reply = Packet::new(
             Kind::Ack,
             true,
             self.wid,
-            packet.src,
-            packet.seq,
+            src,
+            seq,
             Body::Ack {
                 block_index: block,
-                bitmap,
+                bitmap: &bitmap,
             },
         );
         self.send_packet(to, &reply);
     }
 
-    fn handle_ack(&self, packet: &Packet) {
+    fn handle_ack(&self, packet: &Packet<'_>) {
         let Body::Ack {
             block_index,
             bitmap,
@@ -834,11 +859,21 @@ impl Shared {
         };
         let key = (packet.src, packet.seq, *block_index);
         if let Some(tx) = self.acks.lock().unwrap().get(&key) {
-            let _ = tx.send((*block_index, bitmap.clone()));
+            let _ = tx.send((*block_index, bitmap.to_vec()));
         }
     }
 
+    fn signed_hello(&self, to: Wid) -> ([u8; HANDSHAKE_NONCE_LEN], [u8; HANDSHAKE_AUTH_LEN]) {
+        let nonce = crypto::handshake_nonce();
+        let auth = match &self.key {
+            Some(key) => crypto::hello_auth(key, self.wid, to, &nonce, &self.alias),
+            None => [0u8; HANDSHAKE_AUTH_LEN],
+        };
+        (nonce, auth)
+    }
+
     fn send_hello(&self, to: SocketAddr) {
+        let (nonce, auth) = self.signed_hello(Wid::BROADCAST);
         let hello = Packet::new(
             Kind::Hello,
             false,
@@ -846,7 +881,9 @@ impl Shared {
             Wid::BROADCAST,
             0,
             Body::Hello {
-                alias: self.alias.clone(),
+                alias: &self.alias,
+                nonce,
+                auth,
             },
         );
         self.send_packet(to, &hello);

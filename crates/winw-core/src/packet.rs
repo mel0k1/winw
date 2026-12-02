@@ -3,12 +3,14 @@ use std::fmt;
 use crate::wid::{Wid, WID_BYTES};
 
 pub const MAGIC: u16 = 0x574e;
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 pub const FLAG_RELY: u8 = 0x01;
 pub const HEADER_LEN: usize = 22;
 pub const MAX_DATAGRAM: usize = 1200;
 pub const SEG_MAX: usize = 1024;
 pub const ALIAS_MAX: usize = 32;
+pub const HANDSHAKE_NONCE_LEN: usize = 16;
+pub const HANDSHAKE_AUTH_LEN: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -46,18 +48,20 @@ impl Kind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Body {
+pub enum Body<'a> {
     Data {
         seg_index: u16,
         seg_count: u16,
-        payload: Vec<u8>,
+        payload: &'a [u8],
     },
     Ack {
         block_index: u16,
-        bitmap: Vec<u8>,
+        bitmap: &'a [u8],
     },
     Hello {
-        alias: String,
+        alias: &'a str,
+        nonce: [u8; HANDSHAKE_NONCE_LEN],
+        auth: [u8; HANDSHAKE_AUTH_LEN],
     },
     Ping,
     Pong,
@@ -65,13 +69,13 @@ pub enum Body {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Packet {
+pub struct Packet<'a> {
     pub kind: Kind,
     pub rely: bool,
     pub src: Wid,
     pub dst: Wid,
     pub seq: u32,
-    pub body: Body,
+    pub body: Body<'a>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,8 +106,15 @@ impl fmt::Display for PacketError {
 
 impl std::error::Error for PacketError {}
 
-impl Packet {
-    pub fn new(kind: Kind, rely: bool, src: Wid, dst: Wid, seq: u32, body: Body) -> Self {
+impl Packet<'_> {
+    pub fn new<'a>(
+        kind: Kind,
+        rely: bool,
+        src: Wid,
+        dst: Wid,
+        seq: u32,
+        body: Body<'a>,
+    ) -> Packet<'a> {
         Packet {
             kind,
             rely,
@@ -150,13 +161,15 @@ impl Packet {
                 out.push(bitmap.len() as u8);
                 out.extend_from_slice(bitmap);
             }
-            Body::Hello { alias } => {
+            Body::Hello { alias, nonce, auth } => {
                 let bytes = alias.as_bytes();
                 if bytes.len() > ALIAS_MAX {
                     return Err(PacketError::BadAlias);
                 }
                 out.push(bytes.len() as u8);
                 out.extend_from_slice(bytes);
+                out.extend_from_slice(nonce);
+                out.extend_from_slice(auth);
             }
             Body::Ping | Body::Pong | Body::Bye => {}
         }
@@ -172,7 +185,7 @@ impl Packet {
         Ok(buf)
     }
 
-    pub fn decode(buf: &[u8]) -> Result<Self, PacketError> {
+    pub fn decode(buf: &[u8]) -> Result<Packet<'_>, PacketError> {
         if buf.len() < HEADER_LEN {
             return Err(PacketError::TooShort);
         }
@@ -198,7 +211,7 @@ impl Packet {
                 Body::Data {
                     seg_index: u16::from_be_bytes([rest[0], rest[1]]),
                     seg_count: u16::from_be_bytes([rest[2], rest[3]]),
-                    payload: rest[4..].to_vec(),
+                    payload: &rest[4..],
                 }
             }
             Kind::Ack => {
@@ -211,21 +224,26 @@ impl Packet {
                 }
                 Body::Ack {
                     block_index: u16::from_be_bytes([rest[0], rest[1]]),
-                    bitmap: rest[3..3 + len].to_vec(),
+                    bitmap: &rest[3..3 + len],
                 }
             }
             Kind::Hello => {
-                if rest.is_empty() {
+                let alias_len = rest.first().copied().ok_or(PacketError::BadBody)? as usize;
+                let alias_end = 1 + alias_len;
+                let body_len = alias_end + HANDSHAKE_NONCE_LEN + HANDSHAKE_AUTH_LEN;
+                if alias_len > ALIAS_MAX || rest.len() < body_len {
                     return Err(PacketError::BadBody);
                 }
-                let len = rest[0] as usize;
-                if len > ALIAS_MAX || rest.len() < 1 + len {
-                    return Err(PacketError::BadBody);
+                let mut nonce = [0u8; HANDSHAKE_NONCE_LEN];
+                nonce.copy_from_slice(&rest[alias_end..alias_end + HANDSHAKE_NONCE_LEN]);
+                let mut auth = [0u8; HANDSHAKE_AUTH_LEN];
+                auth.copy_from_slice(&rest[alias_end + HANDSHAKE_NONCE_LEN..body_len]);
+                Body::Hello {
+                    alias: std::str::from_utf8(&rest[1..alias_end])
+                        .map_err(|_| PacketError::BadAlias)?,
+                    nonce,
+                    auth,
                 }
-                let alias = std::str::from_utf8(&rest[1..1 + len])
-                    .map_err(|_| PacketError::BadAlias)?
-                    .to_owned();
-                Body::Hello { alias }
             }
             Kind::Ping => Body::Ping,
             Kind::Pong => Body::Pong,
@@ -256,6 +274,7 @@ mod tests {
     #[test]
     fn data_roundtrip() {
         let (src, dst) = sample_wids();
+        let payload = vec![b'x'; 100];
         let packet = Packet::new(
             Kind::Data,
             true,
@@ -265,7 +284,7 @@ mod tests {
             Body::Data {
                 seg_index: 3,
                 seg_count: 7,
-                payload: vec![b'x'; 100],
+                payload: &payload,
             },
         );
         let bytes = packet.encode_to_vec().unwrap();
@@ -276,12 +295,14 @@ mod tests {
     #[test]
     fn all_kinds_roundtrip() {
         let (src, dst) = sample_wids();
+        let bitmap = vec![0b1010_0101, 0x00];
+        let alias = "alpha";
         let bodies = [
             (
                 Kind::Ack,
                 Body::Ack {
                     block_index: 2,
-                    bitmap: vec![0b1010_0101, 0x00],
+                    bitmap: &bitmap,
                 },
             ),
             (Kind::Ping, Body::Ping),
@@ -289,7 +310,9 @@ mod tests {
             (
                 Kind::Hello,
                 Body::Hello {
-                    alias: "alpha".into(),
+                    alias,
+                    nonce: [7; HANDSHAKE_NONCE_LEN],
+                    auth: [9; HANDSHAKE_AUTH_LEN],
                 },
             ),
             (Kind::Bye, Body::Bye),
@@ -337,6 +360,7 @@ mod tests {
     #[test]
     fn long_alias_is_rejected() {
         let (src, dst) = sample_wids();
+        let alias = "a".repeat(64);
         let packet = Packet::new(
             Kind::Hello,
             false,
@@ -344,7 +368,9 @@ mod tests {
             dst,
             1,
             Body::Hello {
-                alias: "a".repeat(64),
+                alias: &alias,
+                nonce: [0; HANDSHAKE_NONCE_LEN],
+                auth: [0; HANDSHAKE_AUTH_LEN],
             },
         );
         assert_eq!(packet.encode_to_vec().unwrap_err(), PacketError::BadAlias);
@@ -353,6 +379,7 @@ mod tests {
     #[test]
     fn data_body_needs_four_bytes() {
         let (src, dst) = sample_wids();
+        let payload = vec![];
         let packet = Packet::new(
             Kind::Data,
             false,
@@ -362,11 +389,43 @@ mod tests {
             Body::Data {
                 seg_index: 0,
                 seg_count: 1,
-                payload: vec![],
+                payload: &payload,
             },
         );
         let mut bytes = packet.encode_to_vec().unwrap();
         bytes.truncate(HEADER_LEN + 2);
         assert_eq!(Packet::decode(&bytes).unwrap_err(), PacketError::BadBody);
+    }
+
+    #[test]
+    fn hello_body_needs_nonce_and_auth() {
+        let (src, dst) = sample_wids();
+        let packet = Packet::new(
+            Kind::Hello,
+            false,
+            src,
+            dst,
+            1,
+            Body::Hello {
+                alias: "a",
+                nonce: [0; HANDSHAKE_NONCE_LEN],
+                auth: [0; HANDSHAKE_AUTH_LEN],
+            },
+        );
+        let bytes = packet.encode_to_vec().unwrap();
+        assert_eq!(
+            Packet::decode(&bytes[..HEADER_LEN + 1 + 1 + HANDSHAKE_NONCE_LEN]).unwrap_err(),
+            PacketError::BadBody
+        );
+        assert_eq!(
+            Packet::decode(&bytes[..HEADER_LEN + 1]).unwrap_err(),
+            PacketError::BadBody
+        );
+        let mut short_alias = bytes.clone();
+        short_alias[HEADER_LEN] = ALIAS_MAX as u8 + 1;
+        assert_eq!(
+            Packet::decode(&short_alias).unwrap_err(),
+            PacketError::BadBody
+        );
     }
 }

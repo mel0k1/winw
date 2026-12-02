@@ -171,27 +171,60 @@ fn reliable_flow_state_persists_between_messages() {
 }
 
 #[test]
-fn mismatched_keys_shed_fast_messages() {
+fn mismatched_keys_stay_unconfirmed() {
     let hub = MemoryHub::new(0);
     let a = build(&hub, 21013, "alpha", None, Some("one key"));
     let addr = a.data_addr().expect("memory addr");
     let b = build(&hub, 21014, "beta", Some(addr), Some("another key"));
-    let target = wait_peer(&a, &b, Duration::from_secs(5));
-    a.send_message(target, b"peekaboo", Mode::Fast)
-        .expect("fast send accepted");
-    let mut dropped = true;
+    assert!(
+        a.wait_peer(b.wid(), Duration::from_millis(1200)).is_none(),
+        "wrong-key peer must not be confirmed"
+    );
+    assert!(
+        b.wait_peer(a.wid(), Duration::from_millis(1200)).is_none(),
+        "wrong-key peer must not be confirmed"
+    );
+    a.shutdown();
+    b.shutdown();
+}
+
+#[test]
+fn keyed_node_ignores_unconfirmed_sources() {
+    let hub = MemoryHub::new(0);
+    let a = build(&hub, 21021, "alpha", None, Some("kotiki 2012"));
+    let addr = a.data_addr().expect("memory addr");
+    let b = build(&hub, 21022, "beta", Some(addr), Some("kotiki 2012"));
+    let intruder = build(&hub, 21023, "gamma", None, None);
+    let confirmed = wait_peer(&a, &b, Duration::from_secs(5));
+    let ghost = PeerInfo {
+        wid: a.wid(),
+        alias: "ghost".into(),
+        addr,
+        last_seen: Instant::now(),
+    };
+    intruder
+        .send_message(ghost, b"uninvited", Mode::Fast)
+        .expect("send accepted");
+    let mut silent = true;
     let deadline = Instant::now() + Duration::from_millis(1500);
     while Instant::now() < deadline {
-        match b.events().recv_timeout(Duration::from_millis(200)) {
+        match a.events().recv_timeout(Duration::from_millis(200)) {
             Ok(Event::Message { .. }) => {
-                dropped = false;
+                silent = false;
                 break;
             }
             Ok(_) => {}
             Err(_) => {}
         }
     }
-    assert!(dropped, "wrong-key payload must not reach the peer");
+    assert!(silent, "unconfirmed source must not reach a keyed node");
+    let payload: Vec<u8> = (0..50_000u32).map(|i| (i % 199) as u8).collect();
+    a.send_message(confirmed, &payload, Mode::Rely)
+        .expect("confirmed peer transfers");
+    let (src, data) = wait_message(&b, Duration::from_secs(10));
+    assert_eq!(src, a.wid());
+    assert_eq!(data, payload);
+    intruder.shutdown();
     a.shutdown();
     b.shutdown();
 }
