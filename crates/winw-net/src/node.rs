@@ -8,13 +8,13 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ed25519_dalek::{SigningKey, VerifyingKey};
+
 use crate::crypto::{self, KEY_LEN};
 use crate::link::{Link, UdpLink, MULTICAST_ADDR};
 use crate::table::{NonceCache, PeerInfo, PeerTable};
 use winw_core::chunk::{self, Reassembler};
-use winw_core::packet::{
-    Body, Kind, Packet, ALIAS_MAX, HANDSHAKE_AUTH_LEN, HANDSHAKE_NONCE_LEN, MAX_DATAGRAM,
-};
+use winw_core::packet::{Body, Kind, Packet, ALIAS_MAX, HANDSHAKE_AUTH_LEN, MAX_DATAGRAM};
 use winw_core::wid::Wid;
 
 pub const HELLO_PERIOD: Duration = Duration::from_secs(3);
@@ -118,6 +118,9 @@ struct Shared {
     flows: Arc<Mutex<HashMap<Wid, Flow>>>,
     sessions: Arc<Mutex<HashMap<Wid, [u8; KEY_LEN]>>>,
     key: Option<[u8; KEY_LEN]>,
+    ca: Option<VerifyingKey>,
+    identity: Option<SigningKey>,
+    cert: Option<[u8; 64]>,
     eph_sec: [u8; KEY_LEN],
     eph_pub: [u8; KEY_LEN],
     gateways: Vec<SocketAddr>,
@@ -138,6 +141,9 @@ pub struct NodeBuilder {
     pub hello_period: Duration,
     pub link: Option<Arc<dyn Link>>,
     pub key: Option<[u8; KEY_LEN]>,
+    pub ca: Option<VerifyingKey>,
+    pub identity: Option<SigningKey>,
+    pub cert: Option<[u8; 64]>,
     pub relay: bool,
 }
 
@@ -160,6 +166,11 @@ impl Node {
         let (events_tx, events_rx) = channel::<Event>();
         let boot = Wid::random().as_bytes();
         let (eph_sec, eph_pub) = crypto::eph_keypair();
+        if builder.ca.is_some() && (builder.identity.is_none() || builder.cert.is_none()) {
+            return Err(std::io::Error::other(
+                "PKI mode needs identity key and certificate, run `winw cert` first",
+            ));
+        }
         let shared = Arc::new(Shared {
             wid: builder.wid,
             alias: builder.alias.chars().take(ALIAS_MAX).collect(),
@@ -173,6 +184,9 @@ impl Node {
             flows: Arc::new(Mutex::new(HashMap::new())),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             key: builder.key,
+            ca: builder.ca,
+            identity: builder.identity,
+            cert: builder.cert,
             eph_sec,
             eph_pub,
             gateways: builder.peer.clone(),
@@ -832,19 +846,34 @@ impl Shared {
             nonce,
             auth,
             eph,
+            id_pub,
+            cert,
+            sig,
         } = &packet.body
         else {
             return;
         };
-        if let Some(key) = &self.key {
+        if let Some(ca) = &self.ca {
+            let Ok(id) = VerifyingKey::from_bytes(id_pub) else {
+                return;
+            };
+            if !crypto::verify_cert(ca, packet.src, id_pub, cert) {
+                return;
+            }
+            if !crypto::verify_hello_sig(&id, packet.src, packet.dst, nonce, alias, eph, sig) {
+                return;
+            }
+        } else if let Some(key) = &self.key {
             let expected = crypto::hello_auth(key, packet.src, packet.dst, nonce, alias, eph);
             if !crypto::auth_matches(&expected, auth) {
                 return;
             }
         }
-        let admitted = match &self.key {
-            Some(_) => self.handshakes.lock().unwrap().admit(packet.src, nonce),
-            None => false,
+        let keyed = self.ca.is_some() || self.key.is_some();
+        let admitted = if keyed {
+            self.handshakes.lock().unwrap().admit(packet.src, nonce)
+        } else {
+            false
         };
         let via_gateway = self.gateways.contains(&from);
         let alias = alias.chars().take(ALIAS_MAX).collect::<String>();
@@ -859,15 +888,18 @@ impl Shared {
                 alias,
             });
         }
-        if let Some(key) = &self.key {
-            if admitted {
-                let Some(session) =
+        if keyed && admitted {
+            let session = match (&self.ca, &self.key) {
+                (Some(_), _) => crypto::session_key_pki(&self.eph_sec, eph, packet.src, self.wid),
+                (None, Some(key)) => {
                     crypto::session_key(key, &self.eph_sec, eph, packet.src, self.wid)
-                else {
-                    return;
-                };
-                self.sessions.lock().unwrap().insert(packet.src, session);
-            }
+                }
+                _ => None,
+            };
+            let Some(session) = session else {
+                return;
+            };
+            self.sessions.lock().unwrap().insert(packet.src, session);
         }
         if packet.dst == Wid::BROADCAST {
             if self.relay {
@@ -884,20 +916,14 @@ impl Shared {
                     let _ = self.data_link.send_to(addr, bytes);
                 }
             }
-            if self.key.is_none() || admitted {
-                let (nonce, auth) = self.signed_hello(packet.src);
+            if !keyed || admitted {
                 let reply = Packet::new(
                     Kind::Hello,
                     false,
                     self.wid,
                     packet.src,
                     0,
-                    Body::Hello {
-                        alias: &self.alias,
-                        nonce,
-                        auth,
-                        eph: self.eph_pub,
-                    },
+                    self.hello_body(packet.src),
                 );
                 self.send_packet(from, &reply);
             }
@@ -1056,29 +1082,49 @@ impl Shared {
         }
     }
 
-    fn signed_hello(&self, to: Wid) -> ([u8; HANDSHAKE_NONCE_LEN], [u8; HANDSHAKE_AUTH_LEN]) {
+    fn hello_body(&self, to: Wid) -> Body<'_> {
         let nonce = crypto::handshake_nonce();
-        let auth = match &self.key {
-            Some(key) => crypto::hello_auth(key, self.wid, to, &nonce, &self.alias, &self.eph_pub),
-            None => [0u8; HANDSHAKE_AUTH_LEN],
-        };
-        (nonce, auth)
+        if let Some(identity) = &self.identity {
+            let sig =
+                crypto::sign_hello(identity, self.wid, to, &nonce, &self.alias, &self.eph_pub);
+            let id_pub = identity.verifying_key().to_bytes();
+            let cert = self.cert.unwrap_or([0u8; 64]);
+            Body::Hello {
+                alias: &self.alias,
+                nonce,
+                auth: [0u8; HANDSHAKE_AUTH_LEN],
+                eph: self.eph_pub,
+                id_pub,
+                cert,
+                sig,
+            }
+        } else {
+            let auth = match &self.key {
+                Some(key) => {
+                    crypto::hello_auth(key, self.wid, to, &nonce, &self.alias, &self.eph_pub)
+                }
+                None => [0u8; HANDSHAKE_AUTH_LEN],
+            };
+            Body::Hello {
+                alias: &self.alias,
+                nonce,
+                auth,
+                eph: self.eph_pub,
+                id_pub: [0u8; 32],
+                cert: [0u8; 64],
+                sig: [0u8; 64],
+            }
+        }
     }
 
     fn send_hello(&self, to: SocketAddr) {
-        let (nonce, auth) = self.signed_hello(Wid::BROADCAST);
         let hello = Packet::new(
             Kind::Hello,
             false,
             self.wid,
             Wid::BROADCAST,
             0,
-            Body::Hello {
-                alias: &self.alias,
-                nonce,
-                auth,
-                eph: self.eph_pub,
-            },
+            self.hello_body(Wid::BROADCAST),
         );
         self.send_packet(to, &hello);
     }

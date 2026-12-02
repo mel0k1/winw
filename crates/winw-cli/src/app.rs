@@ -2,6 +2,8 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use ed25519_dalek::{SigningKey, VerifyingKey};
+
 use winw_core::chunk;
 use winw_net::crypto;
 use winw_net::node::{Mode, NetError, Node, NodeBuilder, HELLO_PERIOD};
@@ -10,7 +12,7 @@ use winw_net::table::PeerInfo;
 use crate::args::{Command, ModeArg, EPHEMERAL_PORT};
 use crate::common::{bench_frame, file_frame, mode_name, resolve, text_frame};
 use crate::repl;
-use crate::state::load_or_create;
+use crate::state::{decode_hex32, encode_hex, load_or_create, save_identity};
 
 #[derive(Debug)]
 pub enum AppError {
@@ -41,6 +43,51 @@ impl std::error::Error for AppError {}
 
 pub fn run(command: Command) -> Result<(), AppError> {
     match command {
+        Command::Ca { out } => {
+            let (ca, public) = crypto::ca_keypair();
+            std::fs::write(&out, encode_hex(&ca.to_bytes())).map_err(|error| {
+                AppError::Io(format!(
+                    "failed to write CA secret {}: {error}",
+                    out.display()
+                ))
+            })?;
+            println!("CA public key: {}", encode_hex(&public.to_bytes()));
+            println!("CA secret saved to {}", out.display());
+            Ok(())
+        }
+        Command::Cert { ca, state } => {
+            let secret_text = std::fs::read_to_string(&ca).map_err(|error| {
+                AppError::Io(format!(
+                    "failed to read CA secret {}: {error}",
+                    ca.display()
+                ))
+            })?;
+            let secret = decode_hex32(secret_text.trim())
+                .ok_or_else(|| AppError::Io("CA secret file must hold 64 hex chars".into()))?;
+            let ca_key = SigningKey::from_bytes(&secret);
+            let node_state = load_or_create(&state, None);
+            let id_secret = node_state
+                .id_secret
+                .unwrap_or_else(|| crypto::identity_key().to_bytes());
+            let id_pub = SigningKey::from_bytes(&id_secret)
+                .verifying_key()
+                .to_bytes();
+            let cert = crypto::sign_cert(&ca_key, node_state.wid, &id_pub);
+            save_identity(
+                &state,
+                &node_state.wid,
+                &node_state.alias,
+                &id_secret,
+                &cert,
+            );
+            println!(
+                "certificate issued for {} ({}) into {}",
+                node_state.wid,
+                node_state.alias,
+                state.display()
+            );
+            Ok(())
+        }
         Command::Node {
             alias,
             port,
@@ -49,6 +96,7 @@ pub fn run(command: Command) -> Result<(), AppError> {
             hello_secs,
             no_discovery,
             key,
+            ca,
             relay,
         } => {
             repl::run_node(repl::NodeOptions {
@@ -59,6 +107,7 @@ pub fn run(command: Command) -> Result<(), AppError> {
                 hello_secs,
                 discovery: !no_discovery,
                 key: key.as_deref(),
+                ca: ca.as_deref(),
                 relay,
             });
             Ok(())
@@ -70,11 +119,13 @@ pub fn run(command: Command) -> Result<(), AppError> {
         }
         Command::Ping {
             to,
+            state,
             peer,
             timeout_ms,
             key,
+            ca,
         } => {
-            let node = spawn_node(&peer, key.as_deref())?;
+            let node = spawn_node(&state, &peer, key.as_deref(), ca.as_deref())?;
             let target = resolve_or_fail(&node, &to, timeout_ms)?;
             let (wid, alias) = (target.wid, target.alias.clone());
             let outcome = node.ping(target, Duration::from_millis(timeout_ms));
@@ -92,11 +143,13 @@ pub fn run(command: Command) -> Result<(), AppError> {
             to,
             text,
             mode,
+            state,
             peer,
             timeout_ms,
             key,
+            ca,
         } => {
-            let node = spawn_node(&peer, key.as_deref())?;
+            let node = spawn_node(&state, &peer, key.as_deref(), ca.as_deref())?;
             let target = resolve_or_fail(&node, &to, timeout_ms)?;
             let wid = target.wid;
             let frame = text_frame(&text);
@@ -114,11 +167,13 @@ pub fn run(command: Command) -> Result<(), AppError> {
         Command::File {
             to,
             path,
+            state,
             peer,
             timeout_ms,
             key,
+            ca,
         } => {
-            let node = spawn_node(&peer, key.as_deref())?;
+            let node = spawn_node(&state, &peer, key.as_deref(), ca.as_deref())?;
             let target = resolve_or_fail(&node, &to, timeout_ms)?;
             let name = file_name(&path);
             let outcome = send_file(&node, target, &path, &name);
@@ -131,16 +186,18 @@ pub fn run(command: Command) -> Result<(), AppError> {
             to,
             megs,
             mode,
+            state,
             peer,
             timeout_ms,
             key,
+            ca,
         } => {
             if megs == 0 || megs > 12 {
                 return Err(AppError::Io(
                     "bench size must be between 1 and 12 MiB".into(),
                 ));
             }
-            let node = spawn_node(&peer, key.as_deref())?;
+            let node = spawn_node(&state, &peer, key.as_deref(), ca.as_deref())?;
             let target = resolve_or_fail(&node, &to, timeout_ms)?;
             let frame = bench_frame(megs as usize);
             let net_mode = to_mode(mode);
@@ -188,7 +245,12 @@ fn to_mode(mode: ModeArg) -> Mode {
     }
 }
 
-fn spawn_node(peer: &[String], key: Option<&str>) -> Result<Node, AppError> {
+fn spawn_node(
+    state: &Path,
+    peer: &[String],
+    key: Option<&str>,
+    ca: Option<&str>,
+) -> Result<Node, AppError> {
     let mut peer_addrs = Vec::new();
     for text in peer {
         peer_addrs.push(
@@ -196,7 +258,8 @@ fn spawn_node(peer: &[String], key: Option<&str>) -> Result<Node, AppError> {
                 .map_err(|_| AppError::BadPeer(text.clone()))?,
         );
     }
-    let node_state = load_or_create(Path::new("winw-node.state"), None);
+    let node_state = load_or_create(state, None);
+    let pki = pki_parts(ca, &node_state)?;
     Node::start(NodeBuilder {
         wid: node_state.wid,
         alias: node_state.alias,
@@ -206,9 +269,50 @@ fn spawn_node(peer: &[String], key: Option<&str>) -> Result<Node, AppError> {
         hello_period: HELLO_PERIOD,
         link: None,
         key: key.map(crypto::derive_key),
+        ca: pki.ca,
+        identity: pki.identity,
+        cert: pki.cert,
         relay: false,
     })
     .map_err(|e| AppError::Io(format!("failed to start node: {e}")))
+}
+
+pub struct PkiParts {
+    pub ca: Option<VerifyingKey>,
+    pub identity: Option<SigningKey>,
+    pub cert: Option<[u8; 64]>,
+}
+
+pub fn pki_parts(
+    ca: Option<&str>,
+    node_state: &crate::state::NodeState,
+) -> Result<PkiParts, AppError> {
+    let Some(text) = ca else {
+        return Ok(PkiParts {
+            ca: None,
+            identity: None,
+            cert: None,
+        });
+    };
+    let bytes = decode_hex32(text)
+        .ok_or_else(|| AppError::Io("--ca expects 64 hex chars of the CA public key".into()))?;
+    let ca_key = VerifyingKey::from_bytes(&bytes)
+        .map_err(|_| AppError::Io("--ca hex does not decode to an ed25519 key".into()))?;
+    let Some(secret) = node_state.id_secret else {
+        return Err(AppError::Io(
+            "PKI mode needs a node identity, run `winw cert --ca <secret file>` first".into(),
+        ));
+    };
+    let Some(cert) = node_state.cert else {
+        return Err(AppError::Io(
+            "PKI mode needs a certificate, run `winw cert --ca <secret file>` first".into(),
+        ));
+    };
+    Ok(PkiParts {
+        ca: Some(ca_key),
+        identity: Some(SigningKey::from_bytes(&secret)),
+        cert: Some(cert),
+    })
 }
 
 fn resolve_or_fail(node: &Node, target: &str, timeout_ms: u64) -> Result<PeerInfo, AppError> {

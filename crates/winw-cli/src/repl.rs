@@ -19,6 +19,7 @@ pub struct NodeOptions<'a> {
     pub hello_secs: u64,
     pub discovery: bool,
     pub key: Option<&'a str>,
+    pub ca: Option<&'a str>,
     pub relay: bool,
 }
 
@@ -31,6 +32,7 @@ pub fn run_node(options: NodeOptions<'_>) {
         hello_secs,
         discovery,
         key,
+        ca,
         relay,
     } = options;
     let node_state = load_or_create(&state, alias.as_deref());
@@ -41,6 +43,13 @@ pub fn run_node(options: NodeOptions<'_>) {
             Err(_) => eprintln!("ignoring bad --peer value {text:?}, expected ip:port"),
         }
     }
+    let pki = match crate::app::pki_parts(ca, &node_state) {
+        Ok(pki) => pki,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    };
     let mut builder = NodeBuilder {
         wid: node_state.wid,
         alias: node_state.alias,
@@ -50,9 +59,12 @@ pub fn run_node(options: NodeOptions<'_>) {
         hello_period: Duration::from_secs(hello_secs.max(1)),
         link: None,
         key: key.map(winw_net::crypto::derive_key),
+        ca: pki.ca,
+        identity: pki.identity,
+        cert: pki.cert,
         relay,
     };
-    let encrypted = builder.key.is_some();
+    let encrypted = builder.key.is_some() || builder.ca.is_some();
     let discovery_enabled = builder.discovery;
     let boots = builder.peer.clone();
     let node = match Node::start(clone_builder(&builder)) {
@@ -146,6 +158,9 @@ fn clone_builder(builder: &NodeBuilder) -> NodeBuilder {
         hello_period: builder.hello_period,
         link: None,
         key: builder.key,
+        ca: builder.ca,
+        identity: builder.identity.clone(),
+        cert: builder.cert,
         relay: builder.relay,
     }
 }

@@ -1,5 +1,6 @@
 use chacha20poly1305::aead::{Aead, AeadInOut, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand_core::OsRng;
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -45,6 +46,102 @@ pub fn session_key(
     hasher.update(lo.as_bytes());
     hasher.update(hi.as_bytes());
     Some(hasher.finalize().into())
+}
+
+pub fn session_key_pki(
+    own_secret: &[u8; KEY_LEN],
+    peer_public: &[u8; KEY_LEN],
+    a: Wid,
+    b: Wid,
+) -> Option<[u8; KEY_LEN]> {
+    let shared = x25519_dalek::x25519(*own_secret, *peer_public);
+    if shared == [0u8; KEY_LEN] {
+        return None;
+    }
+    let (lo, hi) = if a.as_bytes() <= b.as_bytes() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"winw-session-v2");
+    hasher.update(shared);
+    hasher.update(lo.as_bytes());
+    hasher.update(hi.as_bytes());
+    Some(hasher.finalize().into())
+}
+
+pub fn ca_keypair() -> (SigningKey, VerifyingKey) {
+    let signing = SigningKey::generate(&mut OsRng);
+    let verifying = signing.verifying_key();
+    (signing, verifying)
+}
+
+pub fn identity_key() -> SigningKey {
+    SigningKey::generate(&mut OsRng)
+}
+
+fn cert_message(wid: Wid, id_pub: &[u8; KEY_LEN]) -> Vec<u8> {
+    let mut message = b"winw-cert-v1".to_vec();
+    message.extend_from_slice(&wid.as_bytes());
+    message.extend_from_slice(id_pub);
+    message
+}
+
+pub fn sign_cert(ca: &SigningKey, wid: Wid, id_pub: &[u8; KEY_LEN]) -> [u8; 64] {
+    ca.sign(&cert_message(wid, id_pub)).to_bytes()
+}
+
+pub fn verify_cert(ca: &VerifyingKey, wid: Wid, id_pub: &[u8; KEY_LEN], cert: &[u8; 64]) -> bool {
+    let Ok(signature) = Signature::from_slice(cert) else {
+        return false;
+    };
+    ca.verify(&cert_message(wid, id_pub), &signature).is_ok()
+}
+
+fn identity_message(
+    src: Wid,
+    dst: Wid,
+    nonce: &[u8; HANDSHAKE_NONCE_LEN],
+    alias: &str,
+    eph: &[u8; KEY_LEN],
+) -> Vec<u8> {
+    let mut message = b"winw-hello-id-v1".to_vec();
+    message.extend_from_slice(&src.as_bytes());
+    message.extend_from_slice(&dst.as_bytes());
+    message.extend_from_slice(nonce);
+    message.extend_from_slice(alias.as_bytes());
+    message.extend_from_slice(eph);
+    message
+}
+
+pub fn sign_hello(
+    identity: &SigningKey,
+    src: Wid,
+    dst: Wid,
+    nonce: &[u8; HANDSHAKE_NONCE_LEN],
+    alias: &str,
+    eph: &[u8; KEY_LEN],
+) -> [u8; 64] {
+    identity
+        .sign(&identity_message(src, dst, nonce, alias, eph))
+        .to_bytes()
+}
+
+pub fn verify_hello_sig(
+    id: &VerifyingKey,
+    src: Wid,
+    dst: Wid,
+    nonce: &[u8; HANDSHAKE_NONCE_LEN],
+    alias: &str,
+    eph: &[u8; KEY_LEN],
+    sig: &[u8; 64],
+) -> bool {
+    let Ok(signature) = Signature::from_slice(sig) else {
+        return false;
+    };
+    id.verify(&identity_message(src, dst, nonce, alias, eph), &signature)
+        .is_ok()
 }
 
 pub fn now_secs() -> u64 {
@@ -298,5 +395,59 @@ mod tests {
     #[test]
     fn handshake_nonces_differ() {
         assert_ne!(handshake_nonce(), handshake_nonce());
+    }
+
+    #[test]
+    fn cert_signs_and_verifies_with_right_ca_only() {
+        let (ca, ca_pub) = ca_keypair();
+        let (_, wrong_pub) = ca_keypair();
+        let identity = identity_key();
+        let id_pub = identity.verifying_key().to_bytes();
+        let wid = Wid::from_bytes([1; WID_BYTES]);
+        let cert = sign_cert(&ca, wid, &id_pub);
+        assert!(verify_cert(&ca_pub, wid, &id_pub, &cert));
+        assert!(!verify_cert(&wrong_pub, wid, &id_pub, &cert));
+        let other_wid = Wid::from_bytes([2; WID_BYTES]);
+        assert!(!verify_cert(&ca_pub, other_wid, &id_pub, &cert));
+        let other_id = identity_key().verifying_key().to_bytes();
+        assert!(!verify_cert(&ca_pub, wid, &other_id, &cert));
+    }
+
+    #[test]
+    fn hello_signature_binds_all_fields() {
+        let identity = identity_key();
+        let id = identity.verifying_key();
+        let src = Wid::from_bytes([1; WID_BYTES]);
+        let dst = Wid::from_bytes([2; WID_BYTES]);
+        let nonce = [9u8; HANDSHAKE_NONCE_LEN];
+        let eph = [5u8; KEY_LEN];
+        let sig = sign_hello(&identity, src, dst, &nonce, "beta", &eph);
+        assert!(verify_hello_sig(&id, src, dst, &nonce, "beta", &eph, &sig));
+        assert!(!verify_hello_sig(
+            &id,
+            src,
+            dst,
+            &nonce,
+            "beta",
+            &[6u8; KEY_LEN],
+            &sig
+        ));
+        assert!(!verify_hello_sig(&id, dst, src, &nonce, "beta", &eph, &sig));
+        let mut broken = sig;
+        broken[0] ^= 0xff;
+        assert!(!verify_hello_sig(
+            &id, src, dst, &nonce, "beta", &eph, &broken
+        ));
+    }
+
+    #[test]
+    fn pki_session_keys_match_without_passphrase() {
+        let (a_sec, a_pub) = eph_keypair();
+        let (b_sec, b_pub) = eph_keypair();
+        let a = Wid::from_bytes([1; WID_BYTES]);
+        let b = Wid::from_bytes([2; WID_BYTES]);
+        let left = session_key_pki(&a_sec, &b_pub, a, b).expect("shared");
+        let right = session_key_pki(&b_sec, &a_pub, b, a).expect("shared");
+        assert_eq!(left, right);
     }
 }

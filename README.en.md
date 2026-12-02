@@ -116,9 +116,13 @@ A packet starts with a 22-byte header: the `WNW` magic, version, kind, flags, se
 
 A node started with `--relay` forwards packets addressed to others: clients with `--peer <relay addr>` meet across networks through it, and every conversation stays encrypted end to end - the relay passes foreign packets body-forward, holding no session keys for other pairs. `--peer` may repeat: a node keeps up to four paths per peer, prefers the direct one, and RELY sends walk the paths in order, penalizing silent ones - a relay that dies between the health check and the message does not drop delivery. Relays forward hellos to each other, so chains of several relays build themselves. Forwarding rules and limitations (symmetric NAT, trusting the relay as a group member) live in [docs/PROTOCOL.md](docs/PROTOCOL.md) (Russian for now).
 
+## pki
+
+A passphrase only tells "ours vs theirs". The `--ca <hex>` flag switches to certificates: `winw ca` creates a certificate authority, `winw cert --ca <file>` issues a node its Ed25519 identity and certificate (stored in the state file). Hellos are signed by the identity, and the signature covers the ephemeral session key - neither identity spoofing nor session interception works without the CA key. `--key` and `--ca` exclude each other; relays, compression and path choice behave identically in both modes.
+
 ## what is missing
 
-Encryption trusts the shared passphrase: peer identity can be proven no stronger than phrase knowledge, and a leaked phrase lets an attacker pose as a peer in new sessions, though past traffic no longer decrypts from the phrase alone. Path choice is rough: path class and hello freshness, without measuring bandwidth per path. Congestion control is rough: the window halves only on silent blocks and repair-round gaps, without telling link load apart from host jitter. The bootstrap address accepts IPv4 only.
+In phrase mode peer identity can be proven no stronger than phrase knowledge - the `--ca` mode adds personal identities, but compromising the CA key compromises the whole group, and there is no certificate revocation. Path choice is rough: path class and hello freshness, without measuring bandwidth per path. Congestion control is rough: the window halves only on silent blocks and repair-round gaps, without telling link load apart from host jitter. The bootstrap address accepts IPv4 only.
 
 ## license
 

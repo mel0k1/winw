@@ -29,6 +29,9 @@ fn two_real_nodes_over_udp() {
         hello_period: Duration::from_millis(200),
         link: None,
         key: None,
+        ca: None,
+        identity: None,
+        cert: None,
         relay: false,
     })
     .expect("node a");
@@ -42,6 +45,9 @@ fn two_real_nodes_over_udp() {
         hello_period: Duration::from_millis(200),
         link: None,
         key: None,
+        ca: None,
+        identity: None,
+        cert: None,
         relay: false,
     })
     .expect("node b");

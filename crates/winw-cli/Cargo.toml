@@ -14,5 +14,6 @@ path = "src/main.rs"
 
 [dependencies]
 winw-core.workspace = true
+ed25519-dalek.workspace = true
 winw-net.workspace = true
 clap = { version = "4", features = ["derive"] }

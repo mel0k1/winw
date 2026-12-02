@@ -3,7 +3,7 @@ use std::fmt;
 use crate::wid::{Wid, WID_BYTES};
 
 pub const MAGIC: u16 = 0x574e;
-pub const VERSION: u8 = 4;
+pub const VERSION: u8 = 5;
 pub const FLAG_RELY: u8 = 0x01;
 pub const FLAG_COMPRESSED: u8 = 0x02;
 pub const HEADER_LEN: usize = 22;
@@ -13,6 +13,9 @@ pub const ALIAS_MAX: usize = 32;
 pub const HANDSHAKE_NONCE_LEN: usize = 16;
 pub const HANDSHAKE_AUTH_LEN: usize = 32;
 pub const HANDSHAKE_EPH_LEN: usize = 32;
+pub const HANDSHAKE_ID_LEN: usize = 32;
+pub const HANDSHAKE_CERT_LEN: usize = 64;
+pub const HANDSHAKE_SIG_LEN: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -49,6 +52,10 @@ impl Kind {
     }
 }
 
+// Hello mirrors the fixed handshake wire layout: alias, nonce, auth, ephemeral
+// key and the PKI triple. Boxing would allocate on the discovery hot path, so
+// the size difference against the tiny control variants is accepted.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Body<'a> {
     Data {
@@ -65,6 +72,9 @@ pub enum Body<'a> {
         nonce: [u8; HANDSHAKE_NONCE_LEN],
         auth: [u8; HANDSHAKE_AUTH_LEN],
         eph: [u8; HANDSHAKE_EPH_LEN],
+        id_pub: [u8; HANDSHAKE_ID_LEN],
+        cert: [u8; HANDSHAKE_CERT_LEN],
+        sig: [u8; HANDSHAKE_SIG_LEN],
     },
     Ping,
     Pong,
@@ -174,6 +184,9 @@ impl Packet<'_> {
                 nonce,
                 auth,
                 eph,
+                id_pub,
+                cert,
+                sig,
             } => {
                 let bytes = alias.as_bytes();
                 if bytes.len() > ALIAS_MAX {
@@ -184,6 +197,9 @@ impl Packet<'_> {
                 out.extend_from_slice(nonce);
                 out.extend_from_slice(auth);
                 out.extend_from_slice(eph);
+                out.extend_from_slice(id_pub);
+                out.extend_from_slice(cert);
+                out.extend_from_slice(sig);
             }
             Body::Ping | Body::Pong | Body::Bye => {}
         }
@@ -245,8 +261,13 @@ impl Packet<'_> {
             Kind::Hello => {
                 let alias_len = rest.first().copied().ok_or(PacketError::BadBody)? as usize;
                 let alias_end = 1 + alias_len;
-                let body_len =
-                    alias_end + HANDSHAKE_NONCE_LEN + HANDSHAKE_AUTH_LEN + HANDSHAKE_EPH_LEN;
+                let body_len = alias_end
+                    + HANDSHAKE_NONCE_LEN
+                    + HANDSHAKE_AUTH_LEN
+                    + HANDSHAKE_EPH_LEN
+                    + HANDSHAKE_ID_LEN
+                    + HANDSHAKE_CERT_LEN
+                    + HANDSHAKE_SIG_LEN;
                 if alias_len > ALIAS_MAX || rest.len() < body_len {
                     return Err(PacketError::BadBody);
                 }
@@ -254,16 +275,48 @@ impl Packet<'_> {
                 nonce.copy_from_slice(&rest[alias_end..alias_end + HANDSHAKE_NONCE_LEN]);
                 let mut auth = [0u8; HANDSHAKE_AUTH_LEN];
                 auth.copy_from_slice(
-                    &rest[alias_end + HANDSHAKE_NONCE_LEN..body_len - HANDSHAKE_EPH_LEN],
+                    &rest[alias_end + HANDSHAKE_NONCE_LEN
+                        ..alias_end + HANDSHAKE_NONCE_LEN + HANDSHAKE_AUTH_LEN],
                 );
                 let mut eph = [0u8; HANDSHAKE_EPH_LEN];
-                eph.copy_from_slice(&rest[body_len - HANDSHAKE_EPH_LEN..body_len]);
+                eph.copy_from_slice(
+                    &rest[alias_end + HANDSHAKE_NONCE_LEN + HANDSHAKE_AUTH_LEN
+                        ..alias_end + HANDSHAKE_NONCE_LEN + HANDSHAKE_AUTH_LEN + HANDSHAKE_EPH_LEN],
+                );
+                let mut id_pub = [0u8; HANDSHAKE_ID_LEN];
+                id_pub.copy_from_slice(
+                    &rest[alias_end + HANDSHAKE_NONCE_LEN + HANDSHAKE_AUTH_LEN + HANDSHAKE_EPH_LEN
+                        ..alias_end
+                            + HANDSHAKE_NONCE_LEN
+                            + HANDSHAKE_AUTH_LEN
+                            + HANDSHAKE_EPH_LEN
+                            + HANDSHAKE_ID_LEN],
+                );
+                let mut cert = [0u8; HANDSHAKE_CERT_LEN];
+                cert.copy_from_slice(
+                    &rest[alias_end
+                        + HANDSHAKE_NONCE_LEN
+                        + HANDSHAKE_AUTH_LEN
+                        + HANDSHAKE_EPH_LEN
+                        + HANDSHAKE_ID_LEN
+                        ..alias_end
+                            + HANDSHAKE_NONCE_LEN
+                            + HANDSHAKE_AUTH_LEN
+                            + HANDSHAKE_EPH_LEN
+                            + HANDSHAKE_ID_LEN
+                            + HANDSHAKE_CERT_LEN],
+                );
+                let mut sig = [0u8; HANDSHAKE_SIG_LEN];
+                sig.copy_from_slice(&rest[body_len - HANDSHAKE_SIG_LEN..body_len]);
                 Body::Hello {
                     alias: std::str::from_utf8(&rest[1..alias_end])
                         .map_err(|_| PacketError::BadAlias)?,
                     nonce,
                     auth,
                     eph,
+                    id_pub,
+                    cert,
+                    sig,
                 }
             }
             Kind::Ping => Body::Ping,
@@ -336,6 +389,9 @@ mod tests {
                     nonce: [7; HANDSHAKE_NONCE_LEN],
                     auth: [9; HANDSHAKE_AUTH_LEN],
                     eph: [11; HANDSHAKE_EPH_LEN],
+                    id_pub: [13; HANDSHAKE_ID_LEN],
+                    cert: [15; HANDSHAKE_CERT_LEN],
+                    sig: [17; HANDSHAKE_SIG_LEN],
                 },
             ),
             (Kind::Bye, Body::Bye),
@@ -395,6 +451,9 @@ mod tests {
                 nonce: [0; HANDSHAKE_NONCE_LEN],
                 auth: [0; HANDSHAKE_AUTH_LEN],
                 eph: [0; HANDSHAKE_EPH_LEN],
+                id_pub: [0; HANDSHAKE_ID_LEN],
+                cert: [0; HANDSHAKE_CERT_LEN],
+                sig: [0; HANDSHAKE_SIG_LEN],
             },
         );
         assert_eq!(packet.encode_to_vec().unwrap_err(), PacketError::BadAlias);
@@ -435,6 +494,9 @@ mod tests {
                 nonce: [0; HANDSHAKE_NONCE_LEN],
                 auth: [0; HANDSHAKE_AUTH_LEN],
                 eph: [0; HANDSHAKE_EPH_LEN],
+                id_pub: [0; HANDSHAKE_ID_LEN],
+                cert: [0; HANDSHAKE_CERT_LEN],
+                sig: [0; HANDSHAKE_SIG_LEN],
             },
         );
         let bytes = packet.encode_to_vec().unwrap();

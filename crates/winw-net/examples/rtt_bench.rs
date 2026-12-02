@@ -91,6 +91,9 @@ fn start_node(hub: &Arc<MemoryHub>, port: u16, alias: &str, peer: Option<SocketA
         hello_period: Duration::from_millis(200),
         link: Some(Arc::new(DelayedLink::new(inner, ONE_WAY_DELAY))),
         key: None,
+        ca: None,
+        identity: None,
+        cert: None,
         relay: false,
     })
     .expect("node starts")

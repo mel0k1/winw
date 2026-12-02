@@ -23,6 +23,16 @@ pub enum ModeArg {
 
 #[derive(Subcommand)]
 pub enum Command {
+    Ca {
+        #[arg(long, default_value = "winw-ca.secret")]
+        out: PathBuf,
+    },
+    Cert {
+        #[arg(long)]
+        ca: PathBuf,
+        #[arg(long, default_value = "winw-node.state")]
+        state: PathBuf,
+    },
     Id {
         #[arg(long, default_value = "winw-node.state")]
         state: PathBuf,
@@ -42,39 +52,53 @@ pub enum Command {
         no_discovery: bool,
         #[arg(long)]
         key: Option<String>,
+        #[arg(long, conflicts_with = "key")]
+        ca: Option<String>,
         #[arg(long)]
         relay: bool,
     },
     Ping {
         to: String,
+        #[arg(long, default_value = "winw-node.state")]
+        state: PathBuf,
         #[arg(long)]
         peer: Vec<String>,
         #[arg(long, default_value_t = 3000)]
         timeout_ms: u64,
         #[arg(long)]
         key: Option<String>,
+        #[arg(long, conflicts_with = "key")]
+        ca: Option<String>,
     },
     Send {
         to: String,
         text: String,
         #[arg(long, default_value = "rely")]
         mode: ModeArg,
+        #[arg(long, default_value = "winw-node.state")]
+        state: PathBuf,
         #[arg(long)]
         peer: Vec<String>,
         #[arg(long, default_value_t = 15000)]
         timeout_ms: u64,
         #[arg(long)]
         key: Option<String>,
+        #[arg(long, conflicts_with = "key")]
+        ca: Option<String>,
     },
     File {
         to: String,
         path: PathBuf,
+        #[arg(long, default_value = "winw-node.state")]
+        state: PathBuf,
         #[arg(long)]
         peer: Vec<String>,
         #[arg(long, default_value_t = 60000)]
         timeout_ms: u64,
         #[arg(long)]
         key: Option<String>,
+        #[arg(long, conflicts_with = "key")]
+        ca: Option<String>,
     },
     Bench {
         to: String,
@@ -82,11 +106,15 @@ pub enum Command {
         megs: u64,
         #[arg(long, default_value = "rely")]
         mode: ModeArg,
+        #[arg(long, default_value = "winw-node.state")]
+        state: PathBuf,
         #[arg(long)]
         peer: Vec<String>,
         #[arg(long, default_value_t = 120000)]
         timeout_ms: u64,
         #[arg(long)]
         key: Option<String>,
+        #[arg(long, conflicts_with = "key")]
+        ca: Option<String>,
     },
 }

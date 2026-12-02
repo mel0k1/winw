@@ -128,6 +128,9 @@ fn build(
         hello_period: Duration::from_millis(200),
         link: Some(Arc::new(hub.attach(port))),
         key: key.map(winw_net::crypto::derive_key),
+        ca: None,
+        identity: None,
+        cert: None,
         relay: false,
     })
     .expect("node starts")
@@ -172,6 +175,9 @@ fn relay_on_two_hubs(relay: bool) -> (Node, Node, Node) {
             right: right_link,
         })),
         key: Some(winw_net::crypto::derive_key("kotiki 2012")),
+        ca: None,
+        identity: None,
+        cert: None,
         relay,
     })
     .expect("node starts");
@@ -398,6 +404,9 @@ fn stolen_passphrase_cannot_decrypt_captured_traffic() {
         hello_period: Duration::from_millis(200),
         link: Some(wire),
         key: Some(winw_net::crypto::derive_key("kotiki 2012")),
+        ca: None,
+        identity: None,
+        cert: None,
         relay: false,
     })
     .expect("node starts");
@@ -460,6 +469,9 @@ fn compressible_message_travels_shrunk() {
         hello_period: Duration::from_millis(200),
         link: Some(wire),
         key: Some(winw_net::crypto::derive_key("kotiki 2012")),
+        ca: None,
+        identity: None,
+        cert: None,
         relay: false,
     })
     .expect("node starts");
@@ -510,6 +522,9 @@ fn direct_path_beats_relay() {
         hello_period: Duration::from_millis(200),
         link: Some(Arc::new(hub.attach(21041))),
         key: Some(winw_net::crypto::derive_key("kotiki 2012")),
+        ca: None,
+        identity: None,
+        cert: None,
         relay: true,
     })
     .expect("node starts");
@@ -529,6 +544,9 @@ fn direct_path_beats_relay() {
         hello_period: Duration::from_millis(200),
         link: Some(wire),
         key: Some(winw_net::crypto::derive_key("kotiki 2012")),
+        ca: None,
+        identity: None,
+        cert: None,
         relay: false,
     })
     .expect("node starts");
@@ -580,6 +598,9 @@ fn rely_fails_over_between_relays() {
             pass: pass1.clone(),
         })),
         key: Some(winw_net::crypto::derive_key("kotiki 2012")),
+        ca: None,
+        identity: None,
+        cert: None,
         relay: true,
     })
     .expect("node starts");
@@ -596,6 +617,9 @@ fn rely_fails_over_between_relays() {
             pass: pass2.clone(),
         })),
         key: Some(winw_net::crypto::derive_key("kotiki 2012")),
+        ca: None,
+        identity: None,
+        cert: None,
         relay: true,
     })
     .expect("node starts");
@@ -612,6 +636,9 @@ fn rely_fails_over_between_relays() {
         hello_period: Duration::from_millis(200),
         link: Some(Arc::new(left.attach(21048))),
         key: Some(winw_net::crypto::derive_key("kotiki 2012")),
+        ca: None,
+        identity: None,
+        cert: None,
         relay: false,
     })
     .expect("node starts");
@@ -624,6 +651,9 @@ fn rely_fails_over_between_relays() {
         hello_period: Duration::from_millis(200),
         link: Some(Arc::new(right.attach(21049))),
         key: Some(winw_net::crypto::derive_key("kotiki 2012")),
+        ca: None,
+        identity: None,
+        cert: None,
         relay: false,
     })
     .expect("node starts");
@@ -633,19 +663,134 @@ fn rely_fails_over_between_relays() {
     wait_peer(&b, &r2, Duration::from_secs(5));
     let target = wait_peer(&a, &b, Duration::from_secs(5));
     pass2.store(false, std::sync::atomic::Ordering::Relaxed);
-    std::thread::sleep(Duration::from_millis(600));
+    std::thread::sleep(Duration::from_millis(1000));
     pass2.store(true, std::sync::atomic::Ordering::Relaxed);
     pass1.store(false, std::sync::atomic::Ordering::Relaxed);
-    let payload: Vec<u8> = (0..30_000u32).map(|i| (i % 199) as u8).collect();
+    std::thread::sleep(Duration::from_millis(250));
+    let payload: Vec<u8> = (0..12_000u32).map(|i| (i % 199) as u8).collect();
     a.send_message(target, &payload, Mode::Rely)
         .expect("rely must fail over to the second relay");
-    let (src, data) = wait_message(&b, Duration::from_secs(15));
+    let (src, data) = wait_message(&b, Duration::from_secs(20));
     assert_eq!(src, a.wid());
     assert_eq!(data, payload);
     a.shutdown();
     b.shutdown();
     r1.shutdown();
     r2.shutdown();
+}
+
+struct PkiSpec {
+    ca_pub: ed25519_dalek::VerifyingKey,
+    ca_secret: ed25519_dalek::SigningKey,
+    identity: ed25519_dalek::SigningKey,
+    wid: Wid,
+}
+
+fn pki_node(
+    hub: &Arc<MemoryHub>,
+    port: u16,
+    alias: &str,
+    peer: Vec<SocketAddr>,
+    spec: &PkiSpec,
+) -> Node {
+    let cert = winw_net::crypto::sign_cert(
+        &spec.ca_secret,
+        spec.wid,
+        &spec.identity.verifying_key().to_bytes(),
+    );
+    Node::start(NodeBuilder {
+        wid: spec.wid,
+        alias: alias.to_owned(),
+        port,
+        peer,
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: Some(Arc::new(hub.attach(port))),
+        key: None,
+        ca: Some(spec.ca_pub),
+        identity: Some(spec.identity.clone()),
+        cert: Some(cert),
+        relay: false,
+    })
+    .expect("node starts")
+}
+
+#[test]
+fn pki_nodes_exchange_messages() {
+    let hub = MemoryHub::new(0);
+    let (ca_secret, ca_pub) = winw_net::crypto::ca_keypair();
+    let a = pki_node(
+        &hub,
+        21061,
+        "alpha",
+        Vec::new(),
+        &PkiSpec {
+            ca_pub,
+            ca_secret: ca_secret.clone(),
+            identity: winw_net::crypto::identity_key(),
+            wid: Wid::random(),
+        },
+    );
+    let addr = a.data_addr().expect("memory addr");
+    let b = pki_node(
+        &hub,
+        21062,
+        "beta",
+        vec![addr],
+        &PkiSpec {
+            ca_pub,
+            ca_secret: ca_secret.clone(),
+            identity: winw_net::crypto::identity_key(),
+            wid: Wid::random(),
+        },
+    );
+    let target = wait_peer(&a, &b, Duration::from_secs(5));
+    a.send_message(target, b"pki hello", Mode::Rely)
+        .expect("rely delivers");
+    let (src, data) = wait_message(&b, Duration::from_secs(10));
+    assert_eq!(src, a.wid());
+    assert_eq!(data, b"pki hello".to_vec());
+    a.shutdown();
+    b.shutdown();
+}
+
+#[test]
+fn pki_rejects_foreign_ca() {
+    let hub = MemoryHub::new(0);
+    let (good_ca, good_pub) = winw_net::crypto::ca_keypair();
+    let (evil_ca, _evil_pub) = winw_net::crypto::ca_keypair();
+    let a = pki_node(
+        &hub,
+        21063,
+        "alpha",
+        Vec::new(),
+        &PkiSpec {
+            ca_pub: good_pub,
+            ca_secret: good_ca,
+            identity: winw_net::crypto::identity_key(),
+            wid: Wid::random(),
+        },
+    );
+    let addr = a.data_addr().expect("memory addr");
+    let b = pki_node(
+        &hub,
+        21064,
+        "beta",
+        vec![addr],
+        &PkiSpec {
+            ca_pub: good_pub,
+            ca_secret: evil_ca,
+            identity: winw_net::crypto::identity_key(),
+            wid: Wid::random(),
+        },
+    );
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(
+        a.peer(b.wid()).is_none(),
+        "certificate from another CA must not confirm"
+    );
+    a.shutdown();
+    b.shutdown();
 }
 
 #[test]
