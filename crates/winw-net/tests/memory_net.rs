@@ -2,8 +2,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use winw_core::chunk::SEG_MAX;
+use winw_core::packet::{Body, Kind, Packet};
 use winw_core::wid::Wid;
 use winw_net::hub::MemoryHub;
+use winw_net::link::Link;
 use winw_net::node::{Event, Mode, Node, NodeBuilder};
 use winw_net::table::PeerInfo;
 
@@ -168,6 +171,47 @@ fn reliable_flow_state_persists_between_messages() {
     assert_eq!(data, payload);
     a.shutdown();
     b.shutdown();
+}
+
+#[test]
+fn oversized_segment_is_rejected() {
+    let hub = MemoryHub::new(0);
+    let a = build(&hub, 21024, "alpha", None, None);
+    let addr = a.data_addr().expect("memory addr");
+    let injector = hub.attach(21025);
+    let sender = Wid::random();
+    let payload = vec![7u8; SEG_MAX + 8];
+    let packet = Packet::new(
+        Kind::Data,
+        false,
+        sender,
+        a.wid(),
+        11,
+        Body::Data {
+            seg_index: 0,
+            seg_count: 1,
+            payload: &payload,
+        },
+    );
+    let bytes = packet.encode_to_vec().expect("encode");
+    injector.send_to(addr, &bytes).expect("inject");
+    let mut silent = true;
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < deadline {
+        match a.events().recv_timeout(Duration::from_millis(200)) {
+            Ok(Event::Message { .. }) => {
+                silent = false;
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    assert!(
+        silent,
+        "segment larger than {SEG_MAX} bytes must not reassemble"
+    );
+    a.shutdown();
 }
 
 #[test]

@@ -655,6 +655,19 @@ fn sweeper_loop(shared: Arc<Shared>) {
             .lock()
             .unwrap()
             .retain(|_, at| at.elapsed() < PARTIAL_TTL);
+        let known: Vec<Wid> = shared
+            .table
+            .lock()
+            .unwrap()
+            .list()
+            .into_iter()
+            .map(|peer| peer.wid)
+            .collect();
+        shared
+            .flows
+            .lock()
+            .unwrap()
+            .retain(|wid, _| known.contains(wid));
     }
 }
 
@@ -754,6 +767,13 @@ impl Shared {
             return;
         };
         if *seg_count == 0 || *seg_count as usize > chunk::MAX_SEGS {
+            return;
+        }
+        let plain_limit = match self.key {
+            Some(_) => chunk::SEG_MAX + crypto::TAG_LEN,
+            None => chunk::SEG_MAX,
+        };
+        if payload.len() > plain_limit {
             return;
         }
         let plain = match &self.key {
