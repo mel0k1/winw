@@ -84,11 +84,11 @@ RELY splits a message into 1024-byte segments and sends them in blocks of 256. T
 Measured on localhost inside one container, loss-free link:
 
 ```
-confirmed goodput: 4 MiB in 1.98s = 17.0 Mbps
-push rate, delivery not guaranteed: 4 MiB in 0.01s = 3671.3 Mbps
+confirmed goodput: 4 MiB in 0.04s = 796.6 Mbps
+push rate, delivery not guaranteed: 4 MiB in 0.01s = 4026.2 Mbps
 ```
 
-RELY is capped by its send-block-then-wait scheme, FAST is capped by syscalls only. Real LAN numbers will differ. Faster RELY is item one on the plans list.
+On a 20 ms RTT link (the rtt_bench example) RELY does 553.8 Mbps versus 88 Mbps before pipelining. RELY used to be capped by its send-block-then-wait scheme; now up to 16 blocks are in flight (RELY_WINDOW), acknowledgments are coalesced per block, and sends are paced 128 packets per millisecond. FAST is still capped by syscalls only. Real LAN numbers will differ.
 
 ## protocol
 
@@ -100,8 +100,7 @@ No encryption, no cross-network routing, no congestion control. Nodes see each o
 
 ## plans
 
-- block pipelining in RELY: send the next block before the previous one is confirmed
-- sliding window instead of blocks
+- sliding window instead of blocks, plus congestion control: block pipelining works now, but under loss a 16-block window can stall on a healthy link - real congestion control is the next step
 - payload encryption
 - copy-free receive path
 

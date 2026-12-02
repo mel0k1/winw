@@ -85,6 +85,23 @@ fn multicast_hello_discovers_peers_without_bootstrap() {
 }
 
 #[test]
+fn reliable_multi_block_transfer_slides_window() {
+    let hub = MemoryHub::new(0);
+    let a = build(&hub, 21009, "alpha", None);
+    let addr = a.data_addr().expect("memory addr");
+    let b = build(&hub, 21010, "beta", Some(addr));
+    let target = wait_peer(&a, &b, Duration::from_secs(5));
+    let payload: Vec<u8> = (0..4_800_000u32).map(|i| (i % 241) as u8).collect();
+    a.send_message(target, &payload, Mode::Rely)
+        .expect("multi block rely survives loss");
+    let (src, data) = wait_message(&b, Duration::from_secs(30));
+    assert_eq!(src, a.wid());
+    assert_eq!(data, payload);
+    a.shutdown();
+    b.shutdown();
+}
+
+#[test]
 fn fast_mode_delivers_on_clean_link() {
     let hub = MemoryHub::new(0);
     let a = build(&hub, 21007, "alpha", None);

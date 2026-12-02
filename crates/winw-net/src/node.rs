@@ -18,8 +18,11 @@ pub const SWEEP_PERIOD: Duration = Duration::from_secs(2);
 pub const PARTIAL_TTL: Duration = Duration::from_secs(30);
 pub const RTO_INITIAL: Duration = Duration::from_millis(150);
 pub const RTO_MAX: Duration = Duration::from_secs(3);
-pub const RTO_MAX_TRIES: u32 = 5;
 pub const BLOCK_DEADLINE: Duration = Duration::from_secs(30);
+pub const RELY_WINDOW: usize = 16;
+pub const ACK_COALESCE: Duration = Duration::from_millis(10);
+pub const PACING_BURST: usize = 128;
+pub const PACING_PAUSE: Duration = Duration::from_millis(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -57,9 +60,10 @@ struct Partial {
     reassembler: Reassembler,
     seg_count: u16,
     last: Instant,
+    ack_times: HashMap<u16, Instant>,
 }
 
-type AckRegistry = HashMap<(Wid, u32, u16), Sender<Vec<u8>>>;
+type AckRegistry = HashMap<(Wid, u32, u16), Sender<(u16, Vec<u8>)>>;
 
 struct Shared {
     wid: Wid,
@@ -67,6 +71,7 @@ struct Shared {
     data_link: Arc<dyn Link>,
     table: Arc<Mutex<PeerTable>>,
     partial: Arc<Mutex<HashMap<(Wid, u32), Partial>>>,
+    delivered: Arc<Mutex<HashMap<(Wid, u32), Instant>>>,
     acks: Arc<Mutex<AckRegistry>>,
     pings: Arc<Mutex<HashMap<u32, Sender<Instant>>>>,
     events: Sender<Event>,
@@ -109,6 +114,7 @@ impl Node {
             data_link,
             table: Arc::new(Mutex::new(PeerTable::default())),
             partial: Arc::new(Mutex::new(HashMap::new())),
+            delivered: Arc::new(Mutex::new(HashMap::new())),
             acks: Arc::new(Mutex::new(HashMap::new())),
             pings: Arc::new(Mutex::new(HashMap::new())),
             events: events_tx,
@@ -296,105 +302,156 @@ impl Node {
         seg_count: u16,
     ) -> Result<(), NetError> {
         let total_blocks = chunk::blocks(seg_count);
-        for block in 0..total_blocks {
-            let start = chunk::block_start(block);
-            let count = chunk::block_len(seg_count, block);
-            if count == 0 {
-                continue;
+        let (tx, rx) = channel::<(u16, Vec<u8>)>();
+        {
+            let mut registry = self.shared.acks.lock().unwrap();
+            for block in 0..total_blocks {
+                registry.insert((peer.wid, msg_id, block), tx.clone());
             }
-            let job = BlockJob {
-                peer,
-                msg_id,
-                seg_count,
-                data,
-                block,
-                start,
-                count,
-            };
-            self.send_block(&job)?;
         }
-        Ok(())
+        let deadline = Instant::now() + BLOCK_DEADLINE;
+        let mut flights: Vec<BlockFlight> =
+            Vec::with_capacity(RELY_WINDOW.min(total_blocks as usize));
+        let mut launched = 0u16;
+        let mut pace = 0usize;
+        let mut outcome = Ok(());
+        while outcome.is_ok() && (launched < total_blocks || !flights.is_empty()) {
+            while flights.len() < RELY_WINDOW && launched < total_blocks {
+                let flight = BlockFlight::new(launched, seg_count);
+                for seg in 0..flight.count {
+                    self.paced_send_seg(
+                        peer,
+                        msg_id,
+                        seg_count,
+                        flight.start + seg,
+                        data,
+                        &mut pace,
+                    );
+                }
+                flights.push(flight);
+                launched += 1;
+            }
+            if outcome.is_err() || flights.is_empty() {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                outcome = Err(NetError::Timeout);
+                break;
+            }
+            let wait = flights
+                .iter()
+                .map(|flight| flight.next_rto_at)
+                .min()
+                .unwrap_or(deadline);
+            match rx.recv_timeout(wait.saturating_duration_since(now)) {
+                Ok((block, bitmap)) => {
+                    if let Some(flight) = flights.iter_mut().find(|f| f.block == block) {
+                        flight.note(bitmap);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => outcome = Err(NetError::Timeout),
+            }
+            if outcome.is_err() {
+                break;
+            }
+            let now = Instant::now();
+            let mut done: Vec<u16> = Vec::new();
+            for flight in flights.iter_mut() {
+                if flight.complete() {
+                    done.push(flight.block);
+                } else if now >= flight.next_rto_at {
+                    for seg in flight.missing() {
+                        self.paced_send_seg(peer, msg_id, seg_count, seg, data, &mut pace);
+                    }
+                    flight.backoff();
+                }
+            }
+            for block in done {
+                flights.retain(|flight| flight.block != block);
+                self.shared
+                    .acks
+                    .lock()
+                    .unwrap()
+                    .remove(&(peer.wid, msg_id, block));
+            }
+        }
+        self.shared
+            .acks
+            .lock()
+            .unwrap()
+            .retain(|(wid, id, _), _| *wid != peer.wid || *id != msg_id);
+        outcome
     }
 
-    fn send_block(&self, job: &BlockJob) -> Result<(), NetError> {
-        let BlockJob {
-            peer,
-            msg_id,
-            seg_count,
-            data,
-            block,
-            start,
-            count,
-        } = *job;
-        let key = (peer.wid, msg_id, block);
-        let (tx, rx) = channel::<Vec<u8>>();
-        self.shared.acks.lock().unwrap().insert(key, tx);
-        let deadline = Instant::now() + BLOCK_DEADLINE;
-        let mut latest: Option<Vec<u8>> = None;
-        let mut tries: u32 = 0;
-        let mut rto = RTO_INITIAL;
-        for seg in 0..count {
-            self.send_seg(peer, msg_id, seg_count, start + seg, data, true);
+    fn paced_send_seg(
+        &self,
+        peer: &PeerInfo,
+        msg_id: u32,
+        seg_count: u16,
+        seg: u16,
+        data: &[u8],
+        pace: &mut usize,
+    ) {
+        self.send_seg(peer, msg_id, seg_count, seg, data, true);
+        *pace += 1;
+        if *pace % PACING_BURST == 0 {
+            std::thread::sleep(PACING_PAUSE);
         }
-        let outcome = loop {
-            if Instant::now() >= deadline {
-                break Err(NetError::Timeout);
-            }
-            let complete = latest
-                .as_ref()
-                .is_some_and(|bitmap| chunk::missing_segments(bitmap, start, count).is_empty());
-            if complete {
-                break Ok(());
-            }
-            match rx.recv_timeout(rto) {
-                Ok(bitmap) => {
-                    let mut newest = bitmap;
-                    while let Ok(pending) = rx.try_recv() {
-                        newest = pending;
-                    }
-                    let improved = match &latest {
-                        Some(old) => acked_segs(&newest) > acked_segs(old),
-                        None => true,
-                    };
-                    if improved {
-                        tries = 0;
-                        rto = RTO_INITIAL;
-                    }
-                    latest = Some(newest);
-                }
-                Err(RecvTimeoutError::Timeout) => {
-                    let missing = match &latest {
-                        Some(bitmap) => chunk::missing_segments(bitmap, start, count),
-                        None => (0..count).collect(),
-                    };
-                    if missing.is_empty() {
-                        break Ok(());
-                    }
-                    tries += 1;
-                    if tries > RTO_MAX_TRIES {
-                        break Err(NetError::Timeout);
-                    }
-                    rto = (rto * 2).min(RTO_MAX);
-                    for seg in missing {
-                        self.send_seg(peer, msg_id, seg_count, seg, data, true);
-                    }
-                }
-                Err(RecvTimeoutError::Disconnected) => break Err(NetError::Timeout),
-            }
-        };
-        self.shared.acks.lock().unwrap().remove(&key);
-        outcome
     }
 }
 
-struct BlockJob<'a> {
-    peer: &'a PeerInfo,
-    msg_id: u32,
-    seg_count: u16,
-    data: &'a [u8],
+struct BlockFlight {
     block: u16,
     start: u16,
     count: u16,
+    latest: Option<Vec<u8>>,
+    rto: Duration,
+    next_rto_at: Instant,
+}
+
+impl BlockFlight {
+    fn new(block: u16, seg_count: u16) -> Self {
+        BlockFlight {
+            block,
+            start: chunk::block_start(block),
+            count: chunk::block_len(seg_count, block),
+            latest: None,
+            rto: RTO_INITIAL,
+            next_rto_at: Instant::now() + RTO_INITIAL,
+        }
+    }
+
+    fn missing(&self) -> Vec<u16> {
+        match &self.latest {
+            Some(bitmap) => chunk::missing_segments(bitmap, self.start, self.count),
+            None => (0..self.count).collect(),
+        }
+    }
+
+    fn complete(&self) -> bool {
+        self.latest.as_ref().is_some_and(|bitmap| {
+            chunk::missing_segments(bitmap, self.start, self.count).is_empty()
+        })
+    }
+
+    fn note(&mut self, bitmap: Vec<u8>) {
+        let improved = match &self.latest {
+            Some(old) => acked_segs(&bitmap) > acked_segs(old),
+            None => true,
+        };
+        if improved {
+            self.rto = RTO_INITIAL;
+            self.next_rto_at = Instant::now() + self.rto;
+            self.latest = Some(bitmap);
+        }
+    }
+
+    fn backoff(&mut self) {
+        self.rto = (self.rto * 2).min(RTO_MAX);
+        self.next_rto_at = Instant::now() + self.rto;
+    }
 }
 
 fn acked_segs(bitmap: &[u8]) -> u32 {
@@ -457,6 +514,11 @@ fn sweeper_loop(shared: Arc<Shared>) {
             .lock()
             .unwrap()
             .retain(|_, partial| partial.last.elapsed() < PARTIAL_TTL);
+        shared
+            .delivered
+            .lock()
+            .unwrap()
+            .retain(|_, at| at.elapsed() < PARTIAL_TTL);
     }
 }
 
@@ -545,12 +607,20 @@ impl Shared {
         let start = chunk::block_start(block);
         let count = chunk::block_len(*seg_count, block);
         let key = (packet.src, packet.seq);
+        if self.delivered.lock().unwrap().contains_key(&key) {
+            if packet.rely {
+                let bitmap = chunk::bitmap(|_| true, start, count);
+                self.send_ack(from, packet, block, bitmap);
+            }
+            return;
+        }
         let outcome = {
             let mut partials = self.partial.lock().unwrap();
             let entry = partials.entry(key).or_insert_with(|| Partial {
                 reassembler: Reassembler::new(*seg_count),
                 seg_count: *seg_count,
                 last: Instant::now(),
+                ack_times: HashMap::new(),
             });
             if entry.seg_count != *seg_count {
                 None
@@ -558,9 +628,22 @@ impl Shared {
                 entry.last = Instant::now();
                 entry.reassembler.insert(*seg_index, payload.clone());
                 let done = entry.reassembler.complete();
-                let ack = packet
-                    .rely
-                    .then(|| chunk::bitmap(|i| entry.reassembler.has(i), start, count));
+                let ack = if packet.rely {
+                    let bitmap = chunk::bitmap(|i| entry.reassembler.has(i), start, count);
+                    let settled = chunk::missing_segments(&bitmap, start, count).is_empty();
+                    let due = entry
+                        .ack_times
+                        .get(&block)
+                        .map_or(true, |at| at.elapsed() >= ACK_COALESCE);
+                    if due || settled {
+                        entry.ack_times.insert(block, Instant::now());
+                        Some(bitmap)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 if done.is_some() {
                     partials.remove(&key);
                 }
@@ -569,26 +652,34 @@ impl Shared {
         };
         if let Some((done, ack)) = outcome {
             if let Some(bitmap) = ack {
-                let reply = Packet::new(
-                    Kind::Ack,
-                    true,
-                    self.wid,
-                    packet.src,
-                    packet.seq,
-                    Body::Ack {
-                        block_index: block,
-                        bitmap,
-                    },
-                );
-                self.send_packet(from, &reply);
+                self.send_ack(from, packet, block, bitmap);
             }
             if let Some(data) = done {
+                self.delivered
+                    .lock()
+                    .unwrap()
+                    .insert((packet.src, packet.seq), Instant::now());
                 let _ = self.events.send(Event::Message {
                     src: packet.src,
                     data,
                 });
             }
         }
+    }
+
+    fn send_ack(&self, to: SocketAddr, packet: &Packet, block: u16, bitmap: Vec<u8>) {
+        let reply = Packet::new(
+            Kind::Ack,
+            true,
+            self.wid,
+            packet.src,
+            packet.seq,
+            Body::Ack {
+                block_index: block,
+                bitmap,
+            },
+        );
+        self.send_packet(to, &reply);
     }
 
     fn handle_ack(&self, packet: &Packet) {
@@ -601,7 +692,7 @@ impl Shared {
         };
         let key = (packet.src, packet.seq, *block_index);
         if let Some(tx) = self.acks.lock().unwrap().get(&key) {
-            let _ = tx.send(bitmap.clone());
+            let _ = tx.send((*block_index, bitmap.clone()));
         }
     }
 
