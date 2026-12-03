@@ -142,6 +142,7 @@ fn start_node(
         cert: None,
         bind: Vec::new(),
         relay: false,
+        relay_token: None,
     })
     .expect("node starts")
 }

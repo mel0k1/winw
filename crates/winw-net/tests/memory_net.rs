@@ -133,6 +133,7 @@ fn build(
         cert: None,
         bind: Vec::new(),
         relay: false,
+        relay_token: None,
     })
     .expect("node starts")
 }
@@ -181,6 +182,7 @@ fn relay_on_two_hubs(relay: bool) -> (Node, Node, Node) {
         cert: None,
         bind: Vec::new(),
         relay,
+        relay_token: None,
     })
     .expect("node starts");
     let relay_addr = r.data_addr().expect("memory addr");
@@ -411,6 +413,7 @@ fn stolen_passphrase_cannot_decrypt_captured_traffic() {
         cert: None,
         bind: Vec::new(),
         relay: false,
+        relay_token: None,
     })
     .expect("node starts");
     let addr = a.data_addr().expect("memory addr");
@@ -477,6 +480,7 @@ fn compressible_message_travels_shrunk() {
         cert: None,
         bind: Vec::new(),
         relay: false,
+        relay_token: None,
     })
     .expect("node starts");
     let addr = a.data_addr().expect("memory addr");
@@ -531,6 +535,7 @@ fn direct_path_beats_relay() {
         cert: None,
         bind: Vec::new(),
         relay: true,
+        relay_token: None,
     })
     .expect("node starts");
     let relay_addr = r.data_addr().expect("memory addr");
@@ -554,6 +559,7 @@ fn direct_path_beats_relay() {
         cert: None,
         bind: Vec::new(),
         relay: false,
+        relay_token: None,
     })
     .expect("node starts");
     let b = build(&hub, 21043, "beta", Some(relay_addr), Some("kotiki 2012"));
@@ -609,6 +615,7 @@ fn rely_fails_over_between_relays() {
         cert: None,
         bind: Vec::new(),
         relay: true,
+        relay_token: None,
     })
     .expect("node starts");
     let r2 = Node::start(NodeBuilder {
@@ -629,6 +636,7 @@ fn rely_fails_over_between_relays() {
         cert: None,
         bind: Vec::new(),
         relay: true,
+        relay_token: None,
     })
     .expect("node starts");
     let boot1 = r1.data_addr().expect("relay one addr");
@@ -649,6 +657,7 @@ fn rely_fails_over_between_relays() {
         cert: None,
         bind: Vec::new(),
         relay: false,
+        relay_token: None,
     })
     .expect("node starts");
     let b = Node::start(NodeBuilder {
@@ -665,6 +674,7 @@ fn rely_fails_over_between_relays() {
         cert: None,
         bind: Vec::new(),
         relay: false,
+        relay_token: None,
     })
     .expect("node starts");
     wait_peer(&a, &r1, Duration::from_secs(5));
@@ -730,6 +740,7 @@ fn pki_node(
         }),
         bind: Vec::new(),
         relay: false,
+        relay_token: None,
     })
     .expect("node starts")
 }
@@ -751,6 +762,7 @@ fn relay_chain_delivers_across_two_relays() {
         cert: None,
         bind: Vec::new(),
         relay: true,
+        relay_token: None,
     })
     .expect("relay1 starts");
     let relay2 = Node::start(NodeBuilder {
@@ -767,6 +779,7 @@ fn relay_chain_delivers_across_two_relays() {
         cert: None,
         bind: Vec::new(),
         relay: true,
+        relay_token: None,
     })
     .expect("relay2 starts");
     let r1_addr = "127.0.0.1:21071".parse().expect("r1 addr");
@@ -785,6 +798,7 @@ fn relay_chain_delivers_across_two_relays() {
         cert: None,
         bind: Vec::new(),
         relay: false,
+        relay_token: None,
     })
     .expect("a starts");
     let b = Node::start(NodeBuilder {
@@ -801,6 +815,7 @@ fn relay_chain_delivers_across_two_relays() {
         cert: None,
         bind: Vec::new(),
         relay: false,
+        relay_token: None,
     })
     .expect("b starts");
     let target = a
@@ -814,6 +829,118 @@ fn relay_chain_delivers_across_two_relays() {
     for node in [a, b, relay1, relay2] {
         node.shutdown();
     }
+}
+
+#[test]
+fn relay_token_rejects_non_holders() {
+    let hub = MemoryHub::new(0);
+    let token = [0xa5u8; 16];
+    let relay = Node::start(NodeBuilder {
+        wid: Wid::random(),
+        alias: "guarded-relay".into(),
+        port: 21091,
+        peer: Vec::new(),
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: Some(Arc::new(hub.attach(21091))),
+        key: None,
+        ca: None,
+        identity: None,
+        cert: None,
+        bind: Vec::new(),
+        relay: true,
+        relay_token: Some(token),
+    })
+    .expect("guarded relay starts");
+    let stranger = Node::start(NodeBuilder {
+        wid: Wid::random(),
+        alias: "stranger".into(),
+        port: 21092,
+        peer: vec!["127.0.0.1:21091".parse().expect("relay addr")],
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: Some(Arc::new(hub.attach(21092))),
+        key: None,
+        ca: None,
+        identity: None,
+        cert: None,
+        bind: Vec::new(),
+        relay: false,
+        relay_token: None,
+    })
+    .expect("stranger starts");
+    std::thread::sleep(Duration::from_millis(1600));
+    assert!(
+        relay.peers().is_empty(),
+        "relay must not admit hellos without the token MAC"
+    );
+    assert!(
+        stranger
+            .wait_peer(relay.wid(), Duration::from_millis(400))
+            .is_none(),
+        "stranger must never learn the guarded relay"
+    );
+    relay.shutdown();
+    stranger.shutdown();
+}
+
+#[test]
+fn relay_token_holders_cross_the_relay() {
+    let hub = MemoryHub::new(0);
+    let token = [0xa5u8; 16];
+    let relay = Node::start(NodeBuilder {
+        wid: Wid::random(),
+        alias: "guarded-relay".into(),
+        port: 21093,
+        peer: Vec::new(),
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: Some(Arc::new(hub.attach(21093))),
+        key: None,
+        ca: None,
+        identity: None,
+        cert: None,
+        bind: Vec::new(),
+        relay: true,
+        relay_token: Some(token),
+    })
+    .expect("guarded relay starts");
+    let mut clients = Vec::new();
+    for (port, alias) in [(21094, "holder-a"), (21095, "holder-b")] {
+        clients.push(
+            Node::start(NodeBuilder {
+                wid: Wid::random(),
+                alias: alias.to_owned(),
+                port,
+                peer: vec!["127.0.0.1:21093".parse().expect("relay addr")],
+                discovery: false,
+                hello_period: Duration::from_millis(200),
+                link: Some(Arc::new(hub.attach(port))),
+                key: None,
+                ca: None,
+                identity: None,
+                cert: None,
+                bind: Vec::new(),
+                relay: false,
+                relay_token: Some(token),
+            })
+            .expect("holder starts"),
+        );
+    }
+    let a = &clients[0];
+    let b = &clients[1];
+    let target = a
+        .wait_peer(b.wid(), Duration::from_secs(5))
+        .expect("holders meet across the guarded relay");
+    a.send_message(target, b"guarded hello", Mode::Rely)
+        .expect("rely over guarded relay");
+    let (src, data) = wait_message(b, Duration::from_secs(10));
+    assert_eq!(src, a.wid());
+    assert_eq!(data, b"guarded hello".to_vec());
+    for node in clients {
+        node.shutdown();
+    }
+    relay.shutdown();
 }
 
 #[test]
@@ -843,6 +970,7 @@ fn relay_cycle_flood_terminates() {
             cert: None,
             bind: Vec::new(),
             relay: true,
+            relay_token: None,
         })
         .expect("ring relay starts");
         nodes.push(node);

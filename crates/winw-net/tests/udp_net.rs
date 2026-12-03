@@ -34,6 +34,7 @@ fn two_real_nodes_over_udp() {
         cert: None,
         bind: Vec::new(),
         relay: false,
+        relay_token: None,
     })
     .expect("node a");
     let addr_a = a.data_addr().expect("bound addr");
@@ -51,6 +52,7 @@ fn two_real_nodes_over_udp() {
         cert: None,
         bind: Vec::new(),
         relay: false,
+        relay_token: None,
     })
     .expect("node b");
     let target = a
@@ -87,6 +89,7 @@ fn ipv6_loopback_peers_exchange_messages() {
         cert: None,
         bind: vec![bind6],
         relay: false,
+        relay_token: None,
     })
     .expect("v6 node a");
     let addr_a = a.data_addr().expect("bound addr");
@@ -105,6 +108,7 @@ fn ipv6_loopback_peers_exchange_messages() {
         cert: None,
         bind: vec![bind6],
         relay: false,
+        relay_token: None,
     })
     .expect("v6 node b");
     let target = a
@@ -135,6 +139,7 @@ fn dual_stack_relay_bridges_families() {
         cert: None,
         bind: Vec::new(),
         relay: true,
+        relay_token: None,
     })
     .expect("dual-stack relay starts");
     let addrs = relay.data_addrs();
@@ -154,6 +159,7 @@ fn dual_stack_relay_bridges_families() {
         cert: None,
         bind: vec!["0.0.0.0".parse().expect("v4 bind")],
         relay: false,
+        relay_token: None,
     })
     .expect("v4-only node starts");
     let v6_only = Node::start(NodeBuilder {
@@ -170,6 +176,7 @@ fn dual_stack_relay_bridges_families() {
         cert: None,
         bind: vec!["::1".parse().expect("v6 bind")],
         relay: false,
+        relay_token: None,
     })
     .expect("v6-only node starts");
     let target = v4_only
@@ -205,6 +212,7 @@ fn mixed_family_peers_are_accepted() {
         cert: None,
         bind: Vec::new(),
         relay: false,
+        relay_token: None,
     })
     .expect("dual-stack node starts with mixed peers");
     let addrs = node.data_addrs();

@@ -196,6 +196,26 @@ pub fn handshake_nonce() -> [u8; HANDSHAKE_NONCE_LEN] {
     bytes
 }
 
+pub const RELAY_TOKEN_LEN: usize = 16;
+
+pub fn relay_auth(
+    token: &[u8; RELAY_TOKEN_LEN],
+    nonce: &[u8; HANDSHAKE_NONCE_LEN],
+    src: Wid,
+    dst: Wid,
+) -> [u8; HANDSHAKE_AUTH_LEN] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"winw-relay-auth-v1");
+    hasher.update(token);
+    hasher.update(nonce);
+    hasher.update(src.as_bytes());
+    hasher.update(dst.as_bytes());
+    let out = hasher.finalize();
+    let mut auth = [0u8; HANDSHAKE_AUTH_LEN];
+    auth.copy_from_slice(&out);
+    auth
+}
+
 pub fn hello_auth(
     key: &[u8; KEY_LEN],
     src: Wid,

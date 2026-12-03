@@ -22,6 +22,7 @@ pub struct NodeOptions<'a> {
     pub ca: Option<&'a str>,
     pub bind: Vec<std::net::IpAddr>,
     pub relay: bool,
+    pub relay_token: Option<&'a str>,
 }
 
 pub fn run_node(options: NodeOptions<'_>) {
@@ -36,6 +37,7 @@ pub fn run_node(options: NodeOptions<'_>) {
         ca,
         bind,
         relay,
+        relay_token,
     } = options;
     let node_state = load_or_create(&state, alias.as_deref());
     let mut peer_addrs = Vec::new();
@@ -66,6 +68,7 @@ pub fn run_node(options: NodeOptions<'_>) {
         cert: pki.cert,
         bind,
         relay,
+        relay_token: parse_relay_token(relay_token),
     };
     let encrypted = builder.key.is_some() || builder.ca.is_some();
     let discovery_enabled = builder.discovery;
@@ -166,7 +169,23 @@ fn clone_builder(builder: &NodeBuilder) -> NodeBuilder {
         cert: builder.cert,
         bind: builder.bind.clone(),
         relay: builder.relay,
+        relay_token: builder.relay_token,
     }
+}
+
+fn parse_relay_token(text: Option<&str>) -> Option<[u8; winw_net::crypto::RELAY_TOKEN_LEN]> {
+    let text = text?;
+    let bytes: Vec<u8> = (0..text.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&text[index..index + 2], 16))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    if bytes.len() != winw_net::crypto::RELAY_TOKEN_LEN {
+        return None;
+    }
+    let mut token = [0u8; winw_net::crypto::RELAY_TOKEN_LEN];
+    token.copy_from_slice(&bytes);
+    Some(token)
 }
 
 fn handle_message(node: &Node, src: winw_core::wid::Wid, data: Vec<u8>) {

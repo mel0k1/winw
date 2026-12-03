@@ -150,6 +150,7 @@ struct Shared {
     gateways: Vec<SocketAddr>,
     multicast_addrs: Vec<SocketAddr>,
     relay: bool,
+    relay_token: Option<[u8; crate::crypto::RELAY_TOKEN_LEN]>,
     events: Sender<Event>,
     running: Arc<AtomicBool>,
     seq: AtomicU32,
@@ -178,6 +179,7 @@ pub struct NodeBuilder {
     pub cert: Option<Certificate>,
     pub bind: Vec<IpAddr>,
     pub relay: bool,
+    pub relay_token: Option<[u8; crate::crypto::RELAY_TOKEN_LEN]>,
 }
 
 pub struct Node {
@@ -263,6 +265,7 @@ impl Node {
             gateways: builder.peer.clone(),
             multicast_addrs,
             relay: builder.relay,
+            relay_token: builder.relay_token,
             events: events_tx,
             running: Arc::new(AtomicBool::new(true)),
             seq: AtomicU32::new(u32::from_be_bytes([boot[0], boot[1], boot[2], boot[3]])),
@@ -928,9 +931,12 @@ fn reader_loop(shared: Arc<Shared>, link: Arc<dyn Link>) {
 }
 
 fn hello_loop(shared: Arc<Shared>, peers: Vec<SocketAddr>, period: Duration) {
+    let guarded = shared.relay_token.is_some() && shared.key.is_none();
     while shared.running.load(Ordering::Relaxed) {
-        for multicast in shared.multicast_addrs.clone() {
-            shared.send_hello(multicast);
+        if !guarded {
+            for multicast in shared.multicast_addrs.clone() {
+                shared.send_hello(multicast);
+            }
         }
         let targets: Vec<SocketAddr> = shared
             .table
@@ -1144,6 +1150,13 @@ impl Shared {
             return;
         };
         let raw_alias: &str = alias;
+        if let Some(token) = &self.relay_token {
+            if self.key.is_none()
+                && *auth != crypto::relay_auth(token, nonce, packet.src, packet.dst)
+            {
+                return;
+            }
+        }
         if let Some(ca) = &self.ca {
             let Ok(id) = VerifyingKey::from_bytes(id_pub) else {
                 return;
@@ -1422,7 +1435,10 @@ impl Shared {
                 Some(key) => {
                     crypto::hello_auth(key, self.wid, to, &nonce, &self.alias, &self.eph_pub)
                 }
-                None => [0u8; HANDSHAKE_AUTH_LEN],
+                None => match &self.relay_token {
+                    Some(token) => crypto::relay_auth(token, &nonce, self.wid, to),
+                    None => [0u8; HANDSHAKE_AUTH_LEN],
+                },
             };
             Body::Hello {
                 alias: &self.alias,

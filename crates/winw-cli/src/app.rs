@@ -118,6 +118,7 @@ pub fn run(command: Command) -> Result<(), AppError> {
             ca,
             bind,
             relay,
+            relay_token,
         } => {
             repl::run_node(repl::NodeOptions {
                 alias,
@@ -130,6 +131,7 @@ pub fn run(command: Command) -> Result<(), AppError> {
                 ca: ca.as_deref(),
                 bind: bind.iter().filter_map(|text| text.parse().ok()).collect(),
                 relay,
+                relay_token: relay_token.as_deref(),
             });
             Ok(())
         }
@@ -298,6 +300,7 @@ fn spawn_node(
         cert: pki.cert,
         bind: Vec::new(),
         relay: false,
+        relay_token: None,
     })
     .map_err(|e| AppError::Io(format!("failed to start node: {e}")))
 }

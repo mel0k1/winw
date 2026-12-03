@@ -62,6 +62,8 @@ pub enum Command {
         bind: Vec<String>,
         #[arg(long)]
         relay: bool,
+        #[arg(long)]
+        relay_token: Option<String>,
     },
     Ping {
         to: String,
