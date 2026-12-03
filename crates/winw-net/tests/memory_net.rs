@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use std::collections::HashSet;
 use winw_core::chunk::SEG_MAX;
 use winw_core::packet::{Body, Kind, Packet};
 use winw_core::wid::Wid;
@@ -842,6 +843,171 @@ fn relay_chain_delivers_across_two_relays() {
     assert_eq!(src, a.wid());
     assert_eq!(data, b"chain hello".to_vec());
     for node in [a, b, relay1, relay2] {
+        node.shutdown();
+    }
+}
+
+struct PerAddrDelayLink {
+    inner: Arc<dyn Link>,
+    slow: HashSet<SocketAddr>,
+    delay: Duration,
+}
+
+impl Link for PerAddrDelayLink {
+    fn send_to(&self, addr: SocketAddr, data: &[u8]) -> std::io::Result<()> {
+        if self.slow.contains(&addr) {
+            let inner = self.inner.clone();
+            let data = data.to_vec();
+            let delay = self.delay;
+            std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                let _ = inner.send_to(addr, &data);
+            });
+            Ok(())
+        } else {
+            self.inner.send_to(addr, data)
+        }
+    }
+
+    fn recv_from(&self, data: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        self.inner.recv_from(data)
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.inner.set_read_timeout(timeout)
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+}
+
+#[test]
+fn paths_rank_by_measured_rtt() {
+    let hub = MemoryHub::new(0);
+    let r1_link = hub.attach(21081);
+    let r1_addr = r1_link.addr();
+    let r1 = Node::start(NodeBuilder {
+        wid: Wid::random(),
+        alias: "fast-relay".into(),
+        port: 21081,
+        peer: Vec::new(),
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: Some(Arc::new(r1_link)),
+        key: None,
+        ca: None,
+        identity: None,
+        cert: None,
+        bind: Vec::new(),
+        relay: true,
+        relay_token: None,
+        transport: Transport::Udp,
+    })
+    .expect("fast relay");
+    let r2_link = hub.attach(21082);
+    let r2_addr = r2_link.addr();
+    let r2 = Node::start(NodeBuilder {
+        wid: Wid::random(),
+        alias: "slow-relay".into(),
+        port: 21082,
+        peer: Vec::new(),
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: Some(Arc::new(r2_link)),
+        key: None,
+        ca: None,
+        identity: None,
+        cert: None,
+        bind: Vec::new(),
+        relay: true,
+        relay_token: None,
+        transport: Transport::Udp,
+    })
+    .expect("slow relay");
+    let b_link = hub.attach(21083);
+    let b = Node::start(NodeBuilder {
+        wid: Wid::random(),
+        alias: "peer-b".into(),
+        port: 21083,
+        peer: vec![r1_addr, r2_addr],
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: Some(Arc::new(b_link)),
+        key: None,
+        ca: None,
+        identity: None,
+        cert: None,
+        bind: Vec::new(),
+        relay: false,
+        relay_token: None,
+        transport: Transport::Udp,
+    })
+    .expect("peer b");
+    let a_link = hub.attach(21084);
+    let a = Node::start(NodeBuilder {
+        wid: Wid::random(),
+        alias: "peer-a".into(),
+        port: 21084,
+        peer: vec![r1_addr, r2_addr],
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: Some(Arc::new(PerAddrDelayLink {
+            inner: Arc::new(a_link),
+            slow: HashSet::from([r2_addr]),
+            delay: Duration::from_millis(120),
+        })),
+        key: None,
+        ca: None,
+        identity: None,
+        cert: None,
+        bind: Vec::new(),
+        relay: false,
+        relay_token: None,
+        transport: Transport::Udp,
+    })
+    .expect("peer a");
+    a.wait_peer(b.wid(), Duration::from_secs(5))
+        .expect("a learns b through the relays");
+    std::thread::sleep(Duration::from_millis(2600));
+    let paths = a.peer_paths(b.wid());
+    assert_eq!(
+        paths.len(),
+        3,
+        "two relay paths plus the multicast-emulated direct path, got {paths:?}"
+    );
+    let mut by_addr = std::collections::HashMap::new();
+    for stat in &paths {
+        by_addr.insert(stat.addr, stat.rtt.expect("every path gets probed"));
+    }
+    assert!(
+        by_addr[&r1_addr] < Duration::from_millis(60),
+        "fast relay path must measure under 60ms, got {:?}",
+        by_addr[&r1_addr]
+    );
+    assert!(
+        by_addr[&r2_addr] > Duration::from_millis(90),
+        "delayed relay path must measure above 90ms, got {:?}",
+        by_addr[&r2_addr]
+    );
+    assert!(
+        by_addr[&r1_addr] < by_addr[&r2_addr],
+        "measured rtt must rank the fast relay above the delayed one"
+    );
+    let best = a
+        .wait_peer(b.wid(), Duration::from_secs(1))
+        .expect("peer still known");
+    let direct: SocketAddr = "127.0.0.1:21083".parse().expect("direct addr");
+    assert_eq!(
+        best.addr, direct,
+        "the direct path wins on group preference, relays rank by measured rtt"
+    );
+    a.send_message(best, b"ranked", Mode::Rely)
+        .expect("rely over the chosen path");
+    let (src, data) = wait_message(&b, Duration::from_secs(10));
+    assert_eq!(src, a.wid());
+    assert_eq!(data, b"ranked".to_vec());
+    for node in [a, b, r1, r2] {
         node.shutdown();
     }
 }

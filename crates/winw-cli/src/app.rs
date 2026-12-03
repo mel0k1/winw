@@ -159,6 +159,17 @@ pub fn run(command: Command) -> Result<(), AppError> {
                 Some(rtt) => {
                     let ms = rtt.as_secs_f64() * 1000.0;
                     println!("pong from {wid} alias={alias} rtt={ms:.1}ms");
+                    for stat in node.peer_paths(wid) {
+                        let rtt_note = stat
+                            .rtt
+                            .map(|rtt| format!("{:.1}ms", rtt.as_secs_f64() * 1000.0))
+                            .unwrap_or_else(|| "unmeasured".to_owned());
+                        let kind = if stat.via_gateway { "relay" } else { "direct" };
+                        println!(
+                            "path {} {kind} rtt={rtt_note} samples={} lost={}",
+                            stat.addr, stat.samples, stat.lost
+                        );
+                    }
                     Ok(())
                 }
                 None => Err(AppError::Net(NetError::Timeout)),

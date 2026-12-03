@@ -16,6 +16,20 @@ pub struct Path {
     pub via_gateway: bool,
     pub last_seen: Instant,
     pub penalty_until: Option<Instant>,
+    pub(crate) rtt_us: Option<u64>,
+    pub(crate) samples: u32,
+    pub(crate) lost: u32,
+    pub(crate) probed: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct PathStat {
+    pub addr: SocketAddr,
+    pub via_gateway: bool,
+    pub rtt: Option<Duration>,
+    pub samples: u32,
+    pub lost: u32,
+    pub age_secs: u64,
 }
 
 impl Path {
@@ -94,18 +108,102 @@ impl PeerTable {
             via_gateway,
             last_seen: Instant::now(),
             penalty_until: None,
+            rtt_us: None,
+            samples: 0,
+            lost: 0,
+            probed: Instant::now(),
+        });
+    }
+
+    pub fn note_rtt(&mut self, wid: Wid, addr: SocketAddr, rtt_us: u64) -> bool {
+        let Some(entry) = self.peers.get_mut(&wid) else {
+            return false;
+        };
+        let Some(path) = entry.paths.iter_mut().find(|path| path.addr == addr) else {
+            return false;
+        };
+        path.rtt_us = Some(match path.rtt_us {
+            Some(prev) => prev * 7 / 8 + rtt_us / 8,
+            None => rtt_us,
+        });
+        path.samples += 1;
+        path.last_seen = Instant::now();
+        path.probed = Instant::now();
+        path.penalty_until = None;
+        true
+    }
+
+    pub fn note_loss(&mut self, wid: Wid, addr: SocketAddr) -> bool {
+        let Some(entry) = self.peers.get_mut(&wid) else {
+            return false;
+        };
+        let Some(path) = entry.paths.iter_mut().find(|path| path.addr == addr) else {
+            return false;
+        };
+        path.lost += 1;
+        path.probed = Instant::now();
+        true
+    }
+
+    pub fn stale_paths(&self, max_age: Duration, limit: usize) -> Vec<(Wid, SocketAddr)> {
+        let mut out: Vec<(Instant, Wid, SocketAddr)> = Vec::new();
+        for (wid, entry) in &self.peers {
+            for path in &entry.paths {
+                if path.probed.elapsed() >= max_age {
+                    out.push((path.probed, *wid, path.addr));
+                }
+            }
+        }
+        out.sort_by_key(|(probed, _, _)| *probed);
+        out.into_iter()
+            .take(limit)
+            .map(|(_, wid, addr)| (wid, addr))
+            .collect()
+    }
+
+    pub fn paths_report(&self, wid: Wid) -> Vec<PathStat> {
+        let Some(entry) = self.peers.get(&wid) else {
+            return Vec::new();
+        };
+        entry
+            .paths
+            .iter()
+            .map(|path| PathStat {
+                addr: path.addr,
+                via_gateway: path.via_gateway,
+                rtt: path.rtt_us.map(Duration::from_micros),
+                samples: path.samples,
+                lost: path.lost,
+                age_secs: path.last_seen.elapsed().as_secs(),
+            })
+            .collect()
+    }
+
+    fn score(path: &Path) -> (u8, u8, u64, u32) {
+        let group = if path.penalized() {
+            2
+        } else if path.via_gateway {
+            1
+        } else {
+            0
+        };
+        let measured = if path.rtt_us.is_some() { 0 } else { 1 };
+        let rtt = path.rtt_us.unwrap_or(0);
+        (group, measured, rtt, path.lost)
+    }
+
+    fn order(paths: &mut [&Path]) {
+        paths.sort_by(|a, b| {
+            Self::score(a)
+                .cmp(&Self::score(b))
+                .then_with(|| b.last_seen.cmp(&a.last_seen))
         });
     }
 
     fn best(entry: &PeerEntry) -> Option<&Path> {
         let mut paths: Vec<&Path> = entry.paths.iter().collect();
-        paths.sort_by_key(|path| std::cmp::Reverse(path.last_seen));
-        let fresh_direct = paths
-            .iter()
-            .find(|path| !path.penalized() && !path.via_gateway)
-            .copied();
-        let fresh_any = paths.iter().find(|path| !path.penalized()).copied();
-        fresh_direct.or(fresh_any).or(paths.first().copied())
+        Self::order(&mut paths);
+        paths.first().copied()
     }
 
     pub fn lookup(&self, wid: Wid) -> Option<PeerInfo> {
@@ -128,20 +226,8 @@ impl PeerTable {
             return Vec::new();
         };
         let mut paths: Vec<&Path> = entry.paths.iter().collect();
-        paths.sort_by_key(|path| std::cmp::Reverse(path.last_seen));
-        let mut ordered: Vec<&Path> = Vec::with_capacity(paths.len());
-        for filter in [
-            |path: &Path| !path.penalized() && !path.via_gateway,
-            |path: &Path| !path.penalized(),
-            |_path: &Path| true,
-        ] {
-            for path in &paths {
-                if filter(path) && !ordered.iter().any(|seen| seen.addr == path.addr) {
-                    ordered.push(path);
-                }
-            }
-        }
-        ordered.into_iter().map(|path| path.addr).collect()
+        Self::order(&mut paths);
+        paths.into_iter().map(|path| path.addr).collect()
     }
 
     pub fn penalize(&mut self, wid: Wid, addr: SocketAddr) -> bool {

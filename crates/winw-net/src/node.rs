@@ -12,7 +12,7 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 
 use crate::crypto::{self, KEY_LEN};
 use crate::link::{Link, UdpLink};
-use crate::table::{NonceCache, PeerInfo, PeerTable};
+use crate::table::{NonceCache, PathStat, PeerInfo, PeerTable};
 use winw_core::chunk::{self, Reassembler};
 use winw_core::packet::{
     Body, Kind, Packet, PacketPeek, ALIAS_MAX, HANDSHAKE_AUTH_LEN, HANDSHAKE_NONCE_LEN,
@@ -23,6 +23,8 @@ use winw_core::wid::Wid;
 pub const HELLO_PERIOD: Duration = Duration::from_secs(3);
 pub const MAX_RELAY_HOPS: u8 = 8;
 pub const PARTIAL_BUDGET: usize = 32 * 1024 * 1024;
+pub const PONG_LOSS_TIMEOUT: Duration = Duration::from_secs(2);
+pub const PROBE_BUDGET: usize = 8;
 
 type SeenCache = HashMap<(Wid, [u8; HANDSHAKE_NONCE_LEN]), Instant>;
 
@@ -126,6 +128,7 @@ struct Partial {
 }
 
 type AckRegistry = HashMap<(Wid, u32, u16), Sender<(u16, Vec<u8>)>>;
+type PingRegistry = HashMap<u32, (Sender<Instant>, Wid, SocketAddr, Instant)>;
 
 struct Shared {
     wid: Wid,
@@ -138,7 +141,7 @@ struct Shared {
     partial_budget: AtomicUsize,
     delivered: Arc<Mutex<HashMap<(Wid, u32), Instant>>>,
     acks: Arc<Mutex<AckRegistry>>,
-    pings: Arc<Mutex<HashMap<u32, Sender<Instant>>>>,
+    pings: Arc<Mutex<PingRegistry>>,
     flows: Arc<Mutex<HashMap<Wid, Flow>>>,
     sessions: Arc<Mutex<HashMap<Wid, [u8; KEY_LEN]>>>,
     key: Option<[u8; KEY_LEN]>,
@@ -358,6 +361,10 @@ impl Node {
             .collect()
     }
 
+    pub fn peer_paths(&self, wid: Wid) -> Vec<PathStat> {
+        self.shared.table.lock().unwrap().paths_report(wid)
+    }
+
     pub fn peers(&self) -> Vec<PeerInfo> {
         self.shared.table.lock().unwrap().list()
     }
@@ -402,7 +409,11 @@ impl Node {
     pub fn ping(&self, peer: PeerInfo, timeout: Duration) -> Option<Duration> {
         let nonce = self.shared.seq.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = channel::<Instant>();
-        self.shared.pings.lock().unwrap().insert(nonce, tx);
+        self.shared
+            .pings
+            .lock()
+            .unwrap()
+            .insert(nonce, (tx, peer.wid, peer.addr, Instant::now()));
         let packet = Packet::new(
             Kind::Ping,
             false,
@@ -978,6 +989,14 @@ fn hello_loop(shared: Arc<Shared>, peers: Vec<SocketAddr>, period: Duration) {
         for peer in &peers {
             shared.send_hello(*peer);
         }
+        for (wid, addr) in shared
+            .table
+            .lock()
+            .unwrap()
+            .stale_paths(period, PROBE_BUDGET)
+        {
+            shared.send_path_ping(wid, addr);
+        }
         let mut slept = Duration::ZERO;
         while slept < period && shared.running.load(Ordering::Relaxed) {
             let step = Duration::from_millis(100);
@@ -993,6 +1012,27 @@ fn sweeper_loop(shared: Arc<Shared>) {
         let removed = shared.table.lock().unwrap().sweep();
         for wid in removed {
             let _ = shared.events.send(Event::PeerDown { wid });
+        }
+        {
+            let expired: Vec<(Wid, SocketAddr)> = {
+                let mut pings = shared.pings.lock().unwrap();
+                let stale: Vec<u32> = pings
+                    .iter()
+                    .filter(|(_, (_, _, _, sent))| sent.elapsed() >= PONG_LOSS_TIMEOUT)
+                    .map(|(seq, _)| *seq)
+                    .collect();
+                stale
+                    .iter()
+                    .filter_map(|seq| pings.remove(seq))
+                    .map(|(_, wid, addr, _)| (wid, addr))
+                    .collect()
+            };
+            if !expired.is_empty() {
+                let mut table = shared.table.lock().unwrap();
+                for (wid, addr) in expired {
+                    table.note_loss(wid, addr);
+                }
+            }
         }
         {
             let mut partials = shared.partial.lock().unwrap();
@@ -1115,8 +1155,17 @@ impl Shared {
                 self.send_packet(from, &pong);
             }
             Kind::Pong => {
-                if let Some(tx) = self.pings.lock().unwrap().get(&packet.seq) {
-                    let _ = tx.send(Instant::now());
+                let now = Instant::now();
+                let entry = self
+                    .pings
+                    .lock()
+                    .unwrap()
+                    .get(&packet.seq)
+                    .map(|(tx, wid, addr, sent)| (tx.clone(), *wid, *addr, *sent));
+                if let Some((tx, wid, addr, sent)) = entry {
+                    let rtt_us = (now - sent).as_micros() as u64;
+                    self.table.lock().unwrap().note_rtt(wid, addr, rtt_us);
+                    let _ = tx.send(now);
                 }
             }
             Kind::Bye => {
@@ -1479,6 +1528,17 @@ impl Shared {
                 ttl: MAX_RELAY_HOPS,
             }
         }
+    }
+
+    fn send_path_ping(&self, to_wid: Wid, addr: SocketAddr) {
+        let nonce = self.seq.fetch_add(1, Ordering::Relaxed);
+        let (tx, _rx) = channel::<Instant>();
+        self.pings
+            .lock()
+            .unwrap()
+            .insert(nonce, (tx, to_wid, addr, Instant::now()));
+        let packet = Packet::new(Kind::Ping, false, self.wid, to_wid, nonce, Body::Ping);
+        self.send_packet(addr, &packet);
     }
 
     fn send_hello(&self, to: SocketAddr) {
