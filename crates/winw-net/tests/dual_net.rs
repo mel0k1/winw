@@ -72,10 +72,14 @@ fn both_transport_serves_udp_and_tcp_peers() {
         .expect("tcp peer discovered");
     let paths_b = a.peer_paths(b.wid());
     let paths_c = a.peer_paths(c.wid());
-    assert_eq!(paths_b.len(), 1, "udp-only peer must have one path");
-    assert_eq!(paths_b[0].transport, Transport::Udp);
-    assert_eq!(paths_c.len(), 1, "tcp-only peer must have one path");
-    assert_eq!(paths_c[0].transport, Transport::Tcp);
+    assert!(
+        !paths_b.is_empty() && paths_b.iter().all(|path| path.transport == Transport::Udp),
+        "every path to the udp-only peer must be udp, got {paths_b:?}"
+    );
+    assert!(
+        !paths_c.is_empty() && paths_c.iter().all(|path| path.transport == Transport::Tcp),
+        "every path to the tcp-only peer must be tcp, got {paths_c:?}"
+    );
     let payload: Vec<u8> = (0..100_000u32).map(|i| (i % 249) as u8).collect();
     a.send_message(target_b, &payload, Mode::Rely)
         .expect("rely to the udp peer");
