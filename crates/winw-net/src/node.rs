@@ -133,7 +133,7 @@ type PingRegistry = HashMap<u32, (Sender<Instant>, Wid, SocketAddr, Instant)>;
 struct Shared {
     wid: Wid,
     alias: String,
-    data_links: Vec<(bool, Arc<dyn Link>)>,
+    data_links: Vec<(bool, Transport, Arc<dyn Link>)>,
     hello_seen: Arc<Mutex<SeenCache>>,
     table: Arc<Mutex<PeerTable>>,
     handshakes: Arc<Mutex<NonceCache>>,
@@ -151,6 +151,7 @@ struct Shared {
     eph_sec: [u8; KEY_LEN],
     eph_pub: [u8; KEY_LEN],
     gateways: Vec<SocketAddr>,
+    transports: Mutex<HashMap<SocketAddr, Transport>>,
     multicast_addrs: Vec<SocketAddr>,
     relay: bool,
     relay_token: Option<[u8; crate::crypto::RELAY_TOKEN_LEN]>,
@@ -168,18 +169,37 @@ pub struct Certificate {
     pub until: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Transport {
-    #[default]
-    Udp,
-    Tcp,
+pub use crate::Transport;
+
+/// One boot peer: an address plus an optional transport hint. Without a hint
+/// the node says hello over both transports and lets the answers teach it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootPeer {
+    pub addr: SocketAddr,
+    pub transport: Option<Transport>,
+}
+
+impl BootPeer {
+    pub fn plain(addr: SocketAddr) -> Self {
+        BootPeer {
+            addr,
+            transport: None,
+        }
+    }
+
+    pub fn over(addr: SocketAddr, transport: Transport) -> Self {
+        BootPeer {
+            addr,
+            transport: Some(transport),
+        }
+    }
 }
 
 pub struct NodeBuilder {
     pub wid: Wid,
     pub alias: String,
     pub port: u16,
-    pub peer: Vec<SocketAddr>,
+    pub peer: Vec<BootPeer>,
     pub discovery: bool,
     pub hello_period: Duration,
     pub link: Option<Arc<dyn Link>>,
@@ -210,28 +230,50 @@ impl Node {
                 IpAddr::V6(Ipv6Addr::UNSPECIFIED),
             ]
         };
-        let mut data_links: Vec<(bool, Arc<dyn Link>)> = Vec::new();
+        let mut data_links: Vec<(bool, Transport, Arc<dyn Link>)> = Vec::new();
         let mut discovery_links: Vec<Arc<dyn Link>> = Vec::new();
         let mut tcp_handles: Vec<crate::tcp_net::TcpLink> = Vec::new();
+        let transports_bound: &[Transport] = match builder.transport {
+            Transport::Udp => &[Transport::Udp],
+            Transport::Tcp => &[Transport::Tcp],
+            Transport::Both => &[Transport::Udp, Transport::Tcp],
+        };
         if let Some(link) = &builder.link {
             let is_v4 = link.local_addr().map(|addr| addr.is_ipv4()).unwrap_or(true);
-            data_links.push((is_v4, link.clone()));
+            let tag = if matches!(builder.transport, Transport::Tcp) {
+                Transport::Tcp
+            } else {
+                Transport::Udp
+            };
+            data_links.push((is_v4, tag, link.clone()));
         } else {
             for host in &requested {
-                let link = match builder.transport {
-                    Transport::Udp => UdpLink::bind_data(*host, builder.port)
-                        .map(|link| Arc::new(link) as Arc<dyn Link>),
-                    Transport::Tcp => {
-                        crate::tcp_net::TcpLink::bind(*host, builder.port).map(|link| {
-                            tcp_handles.push(link.clone());
+                // in Both mode the tcp listener must share the udp port of its
+                // family, or peers booting on a wildcard port would learn an
+                // address only one transport listens on
+                let mut family_port = builder.port;
+                for tag in transports_bound {
+                    let link = match tag {
+                        Transport::Udp => UdpLink::bind_data(*host, builder.port).map(|link| {
+                            if builder.port == 0 {
+                                if let Ok(local) = link.local_addr() {
+                                    family_port = local.port();
+                                }
+                            }
                             Arc::new(link) as Arc<dyn Link>
-                        })
+                        }),
+                        Transport::Tcp | Transport::Both => {
+                            crate::tcp_net::TcpLink::bind(*host, family_port).map(|link| {
+                                tcp_handles.push(link.clone());
+                                Arc::new(link) as Arc<dyn Link>
+                            })
+                        }
+                    };
+                    match link {
+                        Ok(link) => data_links.push((host.is_ipv4(), *tag, link)),
+                        Err(error) if explicit && transports_bound.len() == 1 => return Err(error),
+                        Err(_) => {}
                     }
-                };
-                match link {
-                    Ok(link) => data_links.push((host.is_ipv4(), link)),
-                    Err(error) if explicit => return Err(error),
-                    Err(_) => {}
                 }
             }
             if data_links.is_empty() {
@@ -242,8 +284,8 @@ impl Node {
         }
         let mut multicast_addrs: Vec<SocketAddr> = Vec::new();
         let mut discovery_families: Vec<bool> = Vec::new();
-        if builder.transport == Transport::Udp {
-            for (is_v4, _) in &data_links {
+        if transports_bound.contains(&Transport::Udp) {
+            for (is_v4, _, _) in &data_links {
                 let target = crate::link::multicast_addr(!*is_v4);
                 if !multicast_addrs.contains(&target) {
                     multicast_addrs.push(target);
@@ -251,7 +293,7 @@ impl Node {
                 }
             }
         }
-        if builder.discovery && builder.transport == Transport::Udp {
+        if builder.discovery && transports_bound.contains(&Transport::Udp) {
             for is_v4 in &discovery_families {
                 if let Ok(link) = UdpLink::bind_discovery(!is_v4) {
                     discovery_links.push(Arc::new(link));
@@ -287,7 +329,8 @@ impl Node {
             cert: builder.cert,
             eph_sec,
             eph_pub,
-            gateways: builder.peer.clone(),
+            gateways: builder.peer.iter().map(|peer| peer.addr).collect(),
+            transports: Mutex::new(HashMap::new()),
             multicast_addrs,
             relay: builder.relay,
             relay_token: builder.relay_token,
@@ -301,18 +344,19 @@ impl Node {
             let s = shared.clone();
             std::thread::Builder::new()
                 .name("winw-discovery".into())
-                .spawn(move || reader_loop(s, discovery))?;
+                .spawn(move || reader_loop(s, discovery, Transport::Udp))?;
         }
-        for (_, data) in &shared.data_links {
+        for (_, tag, data) in &shared.data_links {
             let s = shared.clone();
+            let tag = *tag;
             let data = data.clone();
             std::thread::Builder::new()
                 .name("winw-reader".into())
-                .spawn(move || reader_loop(s, data))?;
+                .spawn(move || reader_loop(s, data, tag))?;
         }
         {
             let s = shared.clone();
-            let peers = shared.gateways.clone();
+            let peers = builder.peer.clone();
             let period = builder.hello_period;
             std::thread::Builder::new()
                 .name("winw-hello".into())
@@ -357,7 +401,7 @@ impl Node {
         self.shared
             .data_links
             .iter()
-            .filter_map(|(_, link)| link.local_addr().ok())
+            .filter_map(|(_, _, link)| link.local_addr().ok())
             .collect()
     }
 
@@ -949,14 +993,14 @@ impl Flow {
     }
 }
 
-fn reader_loop(shared: Arc<Shared>, link: Arc<dyn Link>) {
+fn reader_loop(shared: Arc<Shared>, link: Arc<dyn Link>, transport: Transport) {
     link.set_read_timeout(Some(Duration::from_millis(200))).ok();
     let mut buf = vec![0u8; MAX_DATAGRAM + 64];
     while shared.running.load(Ordering::Relaxed) {
         match link.recv_from(&mut buf) {
             Ok((n, from)) => {
                 shared.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                shared.handle_incoming(&mut buf[..n], from);
+                shared.handle_incoming(&mut buf[..n], from, transport);
             }
             Err(error) if error.kind() == ErrorKind::TimedOut => {}
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
@@ -967,7 +1011,7 @@ fn reader_loop(shared: Arc<Shared>, link: Arc<dyn Link>) {
     }
 }
 
-fn hello_loop(shared: Arc<Shared>, peers: Vec<SocketAddr>, period: Duration) {
+fn hello_loop(shared: Arc<Shared>, peers: Vec<BootPeer>, period: Duration) {
     let guarded = shared.relay_token.is_some() && shared.key.is_none();
     while shared.running.load(Ordering::Relaxed) {
         if !guarded {
@@ -987,7 +1031,15 @@ fn hello_loop(shared: Arc<Shared>, peers: Vec<SocketAddr>, period: Duration) {
             shared.send_hello(addr);
         }
         for peer in &peers {
-            shared.send_hello(*peer);
+            match peer.transport {
+                Some(transport) => shared.send_hello_over(peer.addr, transport),
+                None => {
+                    shared.send_hello_over(peer.addr, Transport::Udp);
+                    if shared.has_transport(Transport::Tcp) {
+                        shared.send_hello_over(peer.addr, Transport::Tcp);
+                    }
+                }
+            }
         }
         for (wid, addr) in shared
             .table
@@ -1081,7 +1133,8 @@ fn sweeper_loop(shared: Arc<Shared>) {
 }
 
 impl Shared {
-    fn handle_incoming(&self, bytes: &mut [u8], from: SocketAddr) {
+    fn handle_incoming(&self, bytes: &mut [u8], from: SocketAddr, transport: Transport) {
+        self.transports.lock().unwrap().insert(from, transport);
         let peeked = match Packet::peek(bytes) {
             Some(peeked) => peeked,
             None => return,
@@ -1101,7 +1154,7 @@ impl Shared {
                 .map(|peer| peer.addr)
             {
                 if addr != from {
-                    let _ = self.link_for(addr).send_to(addr, &*bytes);
+                    self.raw_send(addr, &*bytes);
                 }
             }
             return;
@@ -1132,7 +1185,7 @@ impl Shared {
                 len - winw_core::packet::HEADER_LEN
             };
             let payload = &body[4..payload_end];
-            self.handle_data_plain(&peeked, payload, seg_index, seg_count, from);
+            self.handle_data_plain(&peeked, payload, seg_index, seg_count, from, transport);
             return;
         }
         let packet = match Packet::decode(bytes) {
@@ -1140,9 +1193,9 @@ impl Shared {
             Err(_) => return,
         };
         match packet.kind {
-            Kind::Hello => self.handle_hello(bytes, &packet, from),
+            Kind::Hello => self.handle_hello(bytes, &packet, from, transport),
             Kind::Data => {}
-            Kind::Ack => self.handle_ack(&packet, from),
+            Kind::Ack => self.handle_ack(&packet, from, transport),
             Kind::Ping => {
                 let pong = Packet::new(
                     Kind::Pong,
@@ -1208,7 +1261,13 @@ impl Shared {
         false
     }
 
-    fn handle_hello(&self, _bytes: &[u8], packet: &Packet<'_>, from: SocketAddr) {
+    fn handle_hello(
+        &self,
+        _bytes: &[u8],
+        packet: &Packet<'_>,
+        from: SocketAddr,
+        transport: Transport,
+    ) {
         let Body::Hello {
             alias,
             nonce,
@@ -1259,11 +1318,13 @@ impl Shared {
         };
         let via_gateway = self.gateways.contains(&from);
         let alias = alias.chars().take(ALIAS_MAX).collect::<String>();
-        let fresh = self
-            .table
-            .lock()
-            .unwrap()
-            .note(packet.src, alias.clone(), from, via_gateway);
+        let fresh = self.table.lock().unwrap().note(
+            packet.src,
+            alias.clone(),
+            from,
+            via_gateway,
+            transport,
+        );
         if fresh {
             let _ = self.events.send(Event::PeerUp {
                 wid: packet.src,
@@ -1324,7 +1385,7 @@ impl Shared {
                                 .filter(|addr| *addr != from)
                                 .collect();
                             for addr in targets {
-                                let _ = self.link_for(addr).send_to(addr, &buf);
+                                self.raw_send(addr, &buf);
                             }
                         }
                     })
@@ -1351,6 +1412,7 @@ impl Shared {
         seg_index: u16,
         seg_count: u16,
         from: SocketAddr,
+        transport: Transport,
     ) {
         if seg_count == 0 || seg_count as usize > chunk::MAX_SEGS {
             return;
@@ -1358,10 +1420,12 @@ impl Shared {
         if payload.len() > chunk::SEG_MAX {
             return;
         }
-        self.table
-            .lock()
-            .unwrap()
-            .touch(peeked.src, from, self.gateways.contains(&from));
+        self.table.lock().unwrap().touch(
+            peeked.src,
+            from,
+            self.gateways.contains(&from),
+            transport,
+        );
         let block = chunk::block_index(seg_index);
         let start = chunk::block_start(block);
         let count = chunk::block_len(seg_count, block);
@@ -1465,7 +1529,7 @@ impl Shared {
         self.send_packet(to, &reply);
     }
 
-    fn handle_ack(&self, packet: &Packet<'_>, from: SocketAddr) {
+    fn handle_ack(&self, packet: &Packet<'_>, from: SocketAddr, transport: Transport) {
         let Body::Ack {
             block_index,
             bitmap,
@@ -1473,10 +1537,12 @@ impl Shared {
         else {
             return;
         };
-        self.table
-            .lock()
-            .unwrap()
-            .touch(packet.src, from, self.gateways.contains(&from));
+        self.table.lock().unwrap().touch(
+            packet.src,
+            from,
+            self.gateways.contains(&from),
+            transport,
+        );
         let key = (packet.src, packet.seq, *block_index);
         if let Some(tx) = self.acks.lock().unwrap().get(&key) {
             let _ = tx.send((*block_index, bitmap.to_vec()));
@@ -1542,6 +1608,17 @@ impl Shared {
     }
 
     fn send_hello(&self, to: SocketAddr) {
+        let transport = self
+            .transports
+            .lock()
+            .unwrap()
+            .get(&to)
+            .copied()
+            .unwrap_or(Transport::Udp);
+        self.send_hello_over(to, transport);
+    }
+
+    fn send_hello_over(&self, to: SocketAddr, transport: Transport) {
         let hello = Packet::new(
             Kind::Hello,
             false,
@@ -1550,26 +1627,57 @@ impl Shared {
             0,
             self.hello_body(Wid::BROADCAST),
         );
-        self.send_packet(to, &hello);
+        self.send_packet_over(to, transport, &hello);
     }
 
-    fn link_for(&self, addr: SocketAddr) -> &Arc<dyn Link> {
+    fn link_for(&self, addr: SocketAddr, transport: Transport) -> &Arc<dyn Link> {
         self.data_links
             .iter()
-            .find(|(is_v4, _)| *is_v4 == addr.is_ipv4())
-            .map(|(_, link)| link)
-            .unwrap_or(&self.data_links[0].1)
+            .find(|(is_v4, tag, _)| *is_v4 == addr.is_ipv4() && *tag == transport)
+            .or_else(|| {
+                self.data_links
+                    .iter()
+                    .find(|(is_v4, _, _)| *is_v4 == addr.is_ipv4())
+            })
+            .map(|(_, _, link)| link)
+            .unwrap_or(&self.data_links[0].2)
+    }
+
+    fn has_transport(&self, transport: Transport) -> bool {
+        self.data_links.iter().any(|(_, tag, _)| *tag == transport)
+    }
+
+    fn resolve_transport(&self, addr: SocketAddr) -> Transport {
+        self.transports
+            .lock()
+            .unwrap()
+            .get(&addr)
+            .copied()
+            .unwrap_or(Transport::Udp)
     }
 
     fn send_packet(&self, to: SocketAddr, packet: &Packet) {
+        let transport = self.resolve_transport(to);
+        self.send_packet_over(to, transport, packet);
+    }
+
+    fn send_packet_over(&self, to: SocketAddr, transport: Transport, packet: &Packet) {
         PACKET_SCRATCH.with(|scratch| {
             let mut buf = scratch.borrow_mut();
             if packet.encode_into_buf(&mut buf).is_ok() {
                 self.tx_bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
-                let link = self.link_for(to);
+                let link = self.link_for(to, transport);
                 let _ = link.send_to(to, &buf);
             }
         });
+    }
+
+    fn raw_send(&self, to: SocketAddr, bytes: &[u8]) {
+        let transport = self.resolve_transport(to);
+        self.tx_bytes
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        let link = self.link_for(to, transport);
+        let _ = link.send_to(to, bytes);
     }
 }
 #[cfg(test)]

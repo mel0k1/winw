@@ -1,6 +1,5 @@
 use std::fs;
 use std::io;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::Duration;
@@ -44,9 +43,11 @@ pub fn run_node(options: NodeOptions<'_>) {
     let node_state = load_or_create(&state, alias.as_deref());
     let mut peer_addrs = Vec::new();
     for text in &peer {
-        match text.parse::<SocketAddr>() {
-            Ok(addr) => peer_addrs.push(addr),
-            Err(_) => eprintln!("ignoring bad --peer value {text:?}, expected ip:port"),
+        match crate::app::parse_boot_peer(text) {
+            Ok(peer) => peer_addrs.push(peer),
+            Err(_) => {
+                eprintln!("ignoring bad --peer value {text:?}, expected ip:port or tcp://ip:port")
+            }
         }
     }
     let pki = match crate::app::pki_parts(ca, &node_state) {
@@ -56,15 +57,7 @@ pub fn run_node(options: NodeOptions<'_>) {
             std::process::exit(1);
         }
     };
-    let transport = match transport {
-        "tcp" => winw_net::node::Transport::Tcp,
-        other => {
-            if other != "udp" {
-                eprintln!("unknown --transport {other:?}, using udp");
-            }
-            winw_net::node::Transport::Udp
-        }
-    };
+    let transport = crate::app::parse_transport(transport);
     let mut builder = NodeBuilder {
         wid: node_state.wid,
         alias: node_state.alias,
@@ -79,7 +72,7 @@ pub fn run_node(options: NodeOptions<'_>) {
         cert: pki.cert,
         bind,
         relay,
-        relay_token: parse_relay_token(relay_token),
+        relay_token: parse_relay_token(relay_token).or(node_state.relay_token),
         transport,
     };
     let encrypted = builder.key.is_some() || builder.ca.is_some();
@@ -128,7 +121,10 @@ pub fn run_node(options: NodeOptions<'_>) {
         }
     );
     for peer in &boots {
-        println!("  bootstrap peer: {peer}");
+        match peer.transport {
+            Some(transport) => println!("  bootstrap peer: {} over {transport:?}", peer.addr),
+            None => println!("  bootstrap peer: {} over udp+tcp", peer.addr),
+        }
     }
     println!("type help for commands");
     let (line_tx, line_rx) = channel::<String>();

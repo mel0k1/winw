@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use winw_core::wid::Wid;
-use winw_net::node::{Event, Mode, Node, NodeBuilder, Transport};
+use winw_net::node::{BootPeer, Event, Mode, Node, NodeBuilder, Transport};
 
 fn wait_message(node: &Node, timeout: Duration) -> (Wid, Vec<u8>) {
     let deadline = Instant::now() + timeout;
@@ -43,7 +43,7 @@ fn two_real_nodes_over_udp() {
         wid: Wid::random(),
         alias: "udp-b".into(),
         port: 0,
-        peer: vec![addr_a],
+        peer: vec![BootPeer::plain(addr_a)],
         discovery: false,
         hello_period: Duration::from_millis(200),
         link: None,
@@ -101,7 +101,7 @@ fn ipv6_loopback_peers_exchange_messages() {
         wid: Wid::random(),
         alias: "udp6-b".into(),
         port: 27812,
-        peer: vec![addr_a],
+        peer: vec![BootPeer::plain(addr_a)],
         discovery: false,
         hello_period: Duration::from_millis(200),
         link: None,
@@ -154,7 +154,7 @@ fn dual_stack_relay_bridges_families() {
         wid: Wid::random(),
         alias: "v4-side".into(),
         port: 27822,
-        peer: vec![*v4],
+        peer: vec![BootPeer::plain(*v4)],
         discovery: false,
         hello_period: Duration::from_millis(200),
         link: None,
@@ -172,7 +172,7 @@ fn dual_stack_relay_bridges_families() {
         wid: Wid::random(),
         alias: "v6-side".into(),
         port: 27823,
-        peer: vec![*v6],
+        peer: vec![BootPeer::plain(*v6)],
         discovery: false,
         hello_period: Duration::from_millis(200),
         link: None,
@@ -207,8 +207,8 @@ fn mixed_family_peers_are_accepted() {
         alias: "dual".into(),
         port: 27813,
         peer: vec![
-            "127.0.0.1:27814".parse().expect("v4 peer"),
-            "[::1]:27814".parse().expect("v6 peer"),
+            BootPeer::plain("127.0.0.1:27814".parse().expect("v4 peer")),
+            BootPeer::plain("[::1]:27814".parse().expect("v6 peer")),
         ],
         discovery: false,
         hello_period: Duration::from_millis(200),

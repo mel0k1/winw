@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use crate::Transport;
 use winw_core::packet::HANDSHAKE_NONCE_LEN;
 use winw_core::wid::Wid;
 
@@ -14,6 +15,7 @@ pub const PATH_PENALTY: Duration = Duration::from_secs(15);
 pub struct Path {
     pub addr: SocketAddr,
     pub via_gateway: bool,
+    pub transport: Transport,
     pub last_seen: Instant,
     pub penalty_until: Option<Instant>,
     pub(crate) rtt_us: Option<u64>,
@@ -26,6 +28,7 @@ pub struct Path {
 pub struct PathStat {
     pub addr: SocketAddr,
     pub via_gateway: bool,
+    pub transport: Transport,
     pub rtt: Option<Duration>,
     pub samples: u32,
     pub lost: u32,
@@ -66,7 +69,14 @@ pub struct PeerTable {
 }
 
 impl PeerTable {
-    pub fn note(&mut self, wid: Wid, alias: String, addr: SocketAddr, via_gateway: bool) -> bool {
+    pub fn note(
+        &mut self,
+        wid: Wid,
+        alias: String,
+        addr: SocketAddr,
+        via_gateway: bool,
+        transport: Transport,
+    ) -> bool {
         let fresh = !self.peers.contains_key(&wid);
         let entry = self.peers.entry(wid).or_insert_with(|| PeerEntry {
             wid,
@@ -74,21 +84,27 @@ impl PeerTable {
             paths: Vec::new(),
         });
         entry.alias = alias;
-        Self::upsert_path(entry, addr, via_gateway);
+        Self::upsert_path(entry, addr, via_gateway, transport);
         fresh
     }
 
-    pub fn touch(&mut self, wid: Wid, addr: SocketAddr, via_gateway: bool) {
+    pub fn touch(&mut self, wid: Wid, addr: SocketAddr, via_gateway: bool, transport: Transport) {
         let Some(entry) = self.peers.get_mut(&wid) else {
             return;
         };
-        Self::upsert_path(entry, addr, via_gateway);
+        Self::upsert_path(entry, addr, via_gateway, transport);
     }
 
-    fn upsert_path(entry: &mut PeerEntry, addr: SocketAddr, via_gateway: bool) {
+    fn upsert_path(
+        entry: &mut PeerEntry,
+        addr: SocketAddr,
+        via_gateway: bool,
+        transport: Transport,
+    ) {
         if let Some(path) = entry.paths.iter_mut().find(|path| path.addr == addr) {
             path.last_seen = Instant::now();
             path.via_gateway = via_gateway;
+            path.transport = transport;
             path.penalty_until = None;
             return;
         }
@@ -106,6 +122,7 @@ impl PeerTable {
         entry.paths.push(Path {
             addr,
             via_gateway,
+            transport,
             last_seen: Instant::now(),
             penalty_until: None,
             rtt_us: None,
@@ -171,6 +188,7 @@ impl PeerTable {
             .map(|path| PathStat {
                 addr: path.addr,
                 via_gateway: path.via_gateway,
+                transport: path.transport,
                 rtt: path.rtt_us.map(Duration::from_micros),
                 samples: path.samples,
                 lost: path.lost,
@@ -346,11 +364,11 @@ mod tests {
     fn direct_path_beats_gateway_and_recency_breaks_ties() {
         let wid = Wid::from_bytes([2; WID_BYTES]);
         let mut table = PeerTable::default();
-        table.note(wid, "peer".into(), addr(7001), true);
+        table.note(wid, "peer".into(), addr(7001), true, Transport::Udp);
         assert_eq!(table.lookup(wid).unwrap().addr, addr(7001));
-        table.note(wid, "peer".into(), addr(7002), true);
+        table.note(wid, "peer".into(), addr(7002), true, Transport::Udp);
         assert_eq!(table.lookup(wid).unwrap().addr, addr(7002));
-        table.note(wid, "peer".into(), addr(7003), false);
+        table.note(wid, "peer".into(), addr(7003), false, Transport::Udp);
         assert_eq!(table.lookup(wid).unwrap().addr, addr(7003));
         let route = table.route(wid);
         assert_eq!(route[0], addr(7003));
@@ -361,8 +379,8 @@ mod tests {
     fn penalty_demotes_path_until_it_expires() {
         let wid = Wid::from_bytes([3; WID_BYTES]);
         let mut table = PeerTable::default();
-        table.note(wid, "peer".into(), addr(7001), true);
-        table.note(wid, "peer".into(), addr(7002), true);
+        table.note(wid, "peer".into(), addr(7001), true, Transport::Udp);
+        table.note(wid, "peer".into(), addr(7002), true, Transport::Udp);
         assert_eq!(table.lookup(wid).unwrap().addr, addr(7002));
         table.penalize(wid, addr(7002));
         assert_eq!(table.lookup(wid).unwrap().addr, addr(7001));
@@ -381,7 +399,7 @@ mod tests {
         let wid = Wid::from_bytes([4; WID_BYTES]);
         let mut table = PeerTable::default();
         for port in 7001..7006u16 {
-            table.note(wid, "peer".into(), addr(port), true);
+            table.note(wid, "peer".into(), addr(port), true, Transport::Udp);
         }
         let paths = &table.peers.get(&wid).unwrap().paths;
         assert_eq!(paths.len(), PATH_MAX);
@@ -393,12 +411,12 @@ mod tests {
     fn sweep_keeps_entry_while_one_path_is_fresh() {
         let wid = Wid::from_bytes([5; WID_BYTES]);
         let mut table = PeerTable::default();
-        table.note(wid, "peer".into(), addr(7001), true);
-        table.note(wid, "peer".into(), addr(7002), true);
+        table.note(wid, "peer".into(), addr(7001), true, Transport::Udp);
+        table.note(wid, "peer".into(), addr(7002), true, Transport::Udp);
         for path in table.peers.get_mut(&wid).unwrap().paths.iter_mut() {
             path.last_seen -= PEER_TTL;
         }
-        table.note(wid, "peer".into(), addr(7002), true);
+        table.note(wid, "peer".into(), addr(7002), true, Transport::Udp);
         let dropped = table.sweep();
         assert!(dropped.is_empty(), "fresh path must keep the entry alive");
         assert_eq!(table.lookup(wid).unwrap().addr, addr(7002));

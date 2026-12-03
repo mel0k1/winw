@@ -79,6 +79,10 @@ pub enum Command {
         key: Option<String>,
         #[arg(long, conflicts_with = "key")]
         ca: Option<String>,
+        #[arg(long, default_value = "udp")]
+        transport: String,
+        #[arg(long)]
+        relay_token: Option<String>,
     },
     Send {
         to: String,
@@ -95,6 +99,10 @@ pub enum Command {
         key: Option<String>,
         #[arg(long, conflicts_with = "key")]
         ca: Option<String>,
+        #[arg(long, default_value = "udp")]
+        transport: String,
+        #[arg(long)]
+        relay_token: Option<String>,
     },
     File {
         to: String,
@@ -109,6 +117,10 @@ pub enum Command {
         key: Option<String>,
         #[arg(long, conflicts_with = "key")]
         ca: Option<String>,
+        #[arg(long, default_value = "udp")]
+        transport: String,
+        #[arg(long)]
+        relay_token: Option<String>,
     },
     Bench {
         to: String,
@@ -126,5 +138,17 @@ pub enum Command {
         key: Option<String>,
         #[arg(long, conflicts_with = "key")]
         ca: Option<String>,
+        #[arg(long, default_value = "udp")]
+        transport: String,
+        #[arg(long)]
+        relay_token: Option<String>,
+    },
+    RelayToken {
+        #[arg(long, default_value = "winw-node.state")]
+        state: PathBuf,
+        #[arg(long)]
+        set: Option<String>,
+        #[arg(long)]
+        clear: bool,
     },
 }

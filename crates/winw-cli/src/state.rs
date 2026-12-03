@@ -3,6 +3,7 @@ use std::path::Path;
 
 use winw_core::packet::ALIAS_MAX;
 use winw_core::wid::Wid;
+use winw_net::crypto::RELAY_TOKEN_LEN;
 
 pub struct NodeState {
     pub wid: Wid,
@@ -11,7 +12,10 @@ pub struct NodeState {
     pub cert: Option<[u8; 64]>,
     pub cert_from: Option<u64>,
     pub cert_until: Option<u64>,
+    pub relay_token: Option<[u8; RELAY_TOKEN_LEN]>,
 }
+
+const TOKEN_PREFIX: &str = "token:";
 
 pub fn load_or_create(path: &Path, alias_override: Option<&str>) -> NodeState {
     if let Ok(text) = fs::read_to_string(path) {
@@ -24,6 +28,7 @@ pub fn load_or_create(path: &Path, alias_override: Option<&str>) -> NodeState {
                 let cert = lines.next().and_then(|line| decode_hex64(line.trim()));
                 let cert_from = lines.next().and_then(|line| decode_hex_u64(line.trim()));
                 let cert_until = lines.next().and_then(|line| decode_hex_u64(line.trim()));
+                let relay_token = decode_token(&text);
                 if alias_override.is_some() {
                     write_state(
                         path,
@@ -42,6 +47,7 @@ pub fn load_or_create(path: &Path, alias_override: Option<&str>) -> NodeState {
                     cert,
                     cert_from,
                     cert_until,
+                    relay_token,
                 };
             }
         }
@@ -56,7 +62,41 @@ pub fn load_or_create(path: &Path, alias_override: Option<&str>) -> NodeState {
         cert: None,
         cert_from: None,
         cert_until: None,
+        relay_token: None,
     }
+}
+
+/// Stores or clears the relay token as a marked line; everything else in the
+/// state file is left untouched.
+pub fn set_relay_token(path: &Path, token: Option<[u8; RELAY_TOKEN_LEN]>) {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().starts_with(TOKEN_PREFIX))
+        .collect();
+    let mut out = kept.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    if let Some(token) = token {
+        out.push_str(TOKEN_PREFIX);
+        out.push_str(&encode_hex(&token));
+        out.push('\n');
+    }
+    let _ = fs::write(path, out);
+}
+
+fn decode_token(text: &str) -> Option<[u8; RELAY_TOKEN_LEN]> {
+    let line = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix(TOKEN_PREFIX))?;
+    let bytes = decode_hex(line.trim())?;
+    if bytes.len() != RELAY_TOKEN_LEN {
+        return None;
+    }
+    let mut out = [0u8; RELAY_TOKEN_LEN];
+    out.copy_from_slice(&bytes);
+    Some(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -156,7 +196,7 @@ pub fn decode_hex64(text: &str) -> Option<[u8; 64]> {
     Some(out)
 }
 
-fn decode_hex(text: &str) -> Option<Vec<u8>> {
+pub fn decode_hex(text: &str) -> Option<Vec<u8>> {
     if text.len() % 2 != 0 {
         return None;
     }
@@ -210,6 +250,27 @@ mod tests {
         assert_eq!(state.cert, Some(cert));
         assert_eq!(state.cert_from, Some(100));
         assert_eq!(state.cert_until, Some(200));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relay_token_roundtrips_and_survives_rewrites() {
+        let dir = std::env::temp_dir().join(format!("winw-state-test4-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("node.state");
+        let token = [0xabu8; RELAY_TOKEN_LEN];
+        assert!(load_or_create(&path, None).relay_token.is_none());
+        set_relay_token(&path, Some(token));
+        let state = load_or_create(&path, Some("renamed"));
+        assert_eq!(state.relay_token, Some(token));
+        assert_eq!(state.alias, "renamed");
+        // a malformed token line is ignored on load
+        fs::write(&path, format!("{}\ntoken:abcd\n", state.wid.encode())).unwrap();
+        assert!(load_or_create(&path, None).relay_token.is_none());
+        set_relay_token(&path, Some(token));
+        assert_eq!(load_or_create(&path, None).relay_token, Some(token));
+        set_relay_token(&path, None);
+        assert!(load_or_create(&path, None).relay_token.is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 

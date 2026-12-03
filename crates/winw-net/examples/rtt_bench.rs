@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use winw_core::wid::Wid;
 use winw_net::hub::MemoryHub;
 use winw_net::link::Link;
-use winw_net::node::{Event, Mode, Node, NodeBuilder, Transport};
+use winw_net::node::{BootPeer, Event, Mode, Node, NodeBuilder, Transport};
 
 static MEASURING: AtomicBool = AtomicBool::new(false);
 static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
@@ -132,7 +132,9 @@ fn start_node(
         wid: Wid::random(),
         alias: alias.to_owned(),
         port,
-        peer: peer.map(|addr| vec![addr]).unwrap_or_default(),
+        peer: peer
+            .map(|addr| vec![BootPeer::plain(addr)])
+            .unwrap_or_default(),
         discovery: false,
         hello_period: Duration::from_millis(200),
         link: Some(Arc::new(DelayedLink::new(inner, ONE_WAY_DELAY))),

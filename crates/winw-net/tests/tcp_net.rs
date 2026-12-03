@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use winw_core::wid::Wid;
-use winw_net::node::{Event, Mode, Node, NodeBuilder, Transport};
+use winw_net::node::{BootPeer, Event, Mode, Node, NodeBuilder, Transport};
 
 fn wait_message(node: &Node, timeout: Duration) -> (Wid, Vec<u8>) {
     let deadline = Instant::now() + timeout;
@@ -18,7 +18,7 @@ fn wait_message(node: &Node, timeout: Duration) -> (Wid, Vec<u8>) {
     }
 }
 
-fn builder(alias: &str, port: u16, peer: Vec<std::net::SocketAddr>, relay: bool) -> NodeBuilder {
+fn builder(alias: &str, port: u16, peer: Vec<BootPeer>, relay: bool) -> NodeBuilder {
     NodeBuilder {
         wid: Wid::random(),
         alias: alias.to_owned(),
@@ -43,7 +43,7 @@ fn two_real_nodes_over_tcp() {
     let a = Node::start(builder("tcp-a", 0, Vec::new(), false)).expect("node a");
     let addr_a = a.data_addr().expect("bound addr");
     assert!(addr_a.port() != 0, "tcp listener must report its real port");
-    let b = Node::start(builder("tcp-b", 0, vec![addr_a], false)).expect("node b");
+    let b = Node::start(builder("tcp-b", 0, vec![BootPeer::plain(addr_a)], false)).expect("node b");
     let target = a
         .wait_peer(b.wid(), Duration::from_secs(5))
         .expect("b discovered by a");
@@ -73,8 +73,20 @@ fn two_real_nodes_over_tcp() {
 fn tcp_relay_forwards_between_clients() {
     let relay = Node::start(builder("tcp-relay", 0, Vec::new(), true)).expect("relay");
     let addr_relay = relay.data_addr().expect("relay addr");
-    let a = Node::start(builder("tcp-a", 0, vec![addr_relay], false)).expect("node a");
-    let b = Node::start(builder("tcp-b", 0, vec![addr_relay], false)).expect("node b");
+    let a = Node::start(builder(
+        "tcp-a",
+        0,
+        vec![BootPeer::plain(addr_relay)],
+        false,
+    ))
+    .expect("node a");
+    let b = Node::start(builder(
+        "tcp-b",
+        0,
+        vec![BootPeer::plain(addr_relay)],
+        false,
+    ))
+    .expect("node b");
     let target = a
         .wait_peer(b.wid(), Duration::from_secs(5))
         .expect("b meets a through the tcp relay");
@@ -92,8 +104,8 @@ fn tcp_relay_forwards_between_clients() {
 #[test]
 fn tcp_reconnects_after_peer_restart() {
     const PORT: u16 = 28601;
-    let addr = "127.0.0.1:28601".parse().expect("fixed addr");
-    let a = Node::start(builder("tcp-a", 0, vec![addr], false)).expect("node a");
+    let addr: std::net::SocketAddr = "127.0.0.1:28601".parse().expect("fixed addr");
+    let a = Node::start(builder("tcp-a", 0, vec![BootPeer::plain(addr)], false)).expect("node a");
     let first = Node::start(builder("tcp-b1", PORT, Vec::new(), false)).expect("node b1");
     let learned = a
         .wait_peer(first.wid(), Duration::from_secs(5))
@@ -123,7 +135,7 @@ fn tcp_ipv6_nodes_exchange_messages() {
     let b = Node::start(b_builder).expect("node b");
     let addr_b = b.data_addr().expect("v6 addr");
     assert!(addr_b.is_ipv6(), "tcp listener must be v6");
-    let mut a_builder = builder("tcp-a6", 0, vec![addr_b], false);
+    let mut a_builder = builder("tcp-a6", 0, vec![BootPeer::plain(addr_b)], false);
     a_builder.bind = bind6;
     let a = Node::start(a_builder).expect("node a");
     let target = a

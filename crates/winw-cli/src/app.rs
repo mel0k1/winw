@@ -6,7 +6,9 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 
 use winw_core::chunk;
 use winw_net::crypto;
-use winw_net::node::{Certificate, Mode, NetError, Node, NodeBuilder, Transport, HELLO_PERIOD};
+use winw_net::node::{
+    BootPeer, Certificate, Mode, NetError, Node, NodeBuilder, Transport, HELLO_PERIOD,
+};
 use winw_net::table::PeerInfo;
 
 use crate::args::{Command, ModeArg, EPHEMERAL_PORT};
@@ -149,8 +151,17 @@ pub fn run(command: Command) -> Result<(), AppError> {
             timeout_ms,
             key,
             ca,
+            transport,
+            relay_token,
         } => {
-            let node = spawn_node(&state, &peer, key.as_deref(), ca.as_deref())?;
+            let node = spawn_node(
+                &state,
+                &peer,
+                key.as_deref(),
+                ca.as_deref(),
+                &transport,
+                relay_token.as_deref(),
+            )?;
             let target = resolve_or_fail(&node, &to, timeout_ms)?;
             let (wid, alias) = (target.wid, target.alias.clone());
             let outcome = node.ping(target, Duration::from_millis(timeout_ms));
@@ -184,8 +195,17 @@ pub fn run(command: Command) -> Result<(), AppError> {
             timeout_ms,
             key,
             ca,
+            transport,
+            relay_token,
         } => {
-            let node = spawn_node(&state, &peer, key.as_deref(), ca.as_deref())?;
+            let node = spawn_node(
+                &state,
+                &peer,
+                key.as_deref(),
+                ca.as_deref(),
+                &transport,
+                relay_token.as_deref(),
+            )?;
             let target = resolve_or_fail(&node, &to, timeout_ms)?;
             let wid = target.wid;
             let frame = text_frame(&text);
@@ -208,8 +228,17 @@ pub fn run(command: Command) -> Result<(), AppError> {
             timeout_ms,
             key,
             ca,
+            transport,
+            relay_token,
         } => {
-            let node = spawn_node(&state, &peer, key.as_deref(), ca.as_deref())?;
+            let node = spawn_node(
+                &state,
+                &peer,
+                key.as_deref(),
+                ca.as_deref(),
+                &transport,
+                relay_token.as_deref(),
+            )?;
             let target = resolve_or_fail(&node, &to, timeout_ms)?;
             let name = file_name(&path);
             let outcome = send_file(&node, target, &path, &name);
@@ -227,13 +256,22 @@ pub fn run(command: Command) -> Result<(), AppError> {
             timeout_ms,
             key,
             ca,
+            transport,
+            relay_token,
         } => {
             if megs == 0 || megs > 12 {
                 return Err(AppError::Io(
                     "bench size must be between 1 and 12 MiB".into(),
                 ));
             }
-            let node = spawn_node(&state, &peer, key.as_deref(), ca.as_deref())?;
+            let node = spawn_node(
+                &state,
+                &peer,
+                key.as_deref(),
+                ca.as_deref(),
+                &transport,
+                relay_token.as_deref(),
+            )?;
             let target = resolve_or_fail(&node, &to, timeout_ms)?;
             let warmup = bench_frame(4);
             node.send_message(target.clone(), &warmup, to_mode(mode))
@@ -254,6 +292,29 @@ pub fn run(command: Command) -> Result<(), AppError> {
                 "{label}: {megs} MiB in {:.2}s = {mbps:.1} Mbps",
                 elapsed.as_secs_f64()
             );
+            Ok(())
+        }
+        Command::RelayToken { state, set, clear } => {
+            if set.is_some() == clear {
+                return Err(AppError::Io(
+                    "pass exactly one of --set <hex> or --clear".into(),
+                ));
+            }
+            let node_state = load_or_create(&state, None);
+            let token = match set {
+                Some(text) => match parse_token_hex(&text) {
+                    Some(token) => Some(token),
+                    None => {
+                        return Err(AppError::Io("--set expects 32 hex chars (16 bytes)".into()))
+                    }
+                },
+                None => None,
+            };
+            crate::state::set_relay_token(&state, token);
+            match token {
+                Some(_) => println!("relay token stored for {}", node_state.wid),
+                None => println!("relay token cleared for {}", node_state.wid),
+            }
             Ok(())
         }
     }
@@ -284,21 +345,72 @@ fn to_mode(mode: ModeArg) -> Mode {
     }
 }
 
+pub fn parse_transport(text: &str) -> Transport {
+    match text {
+        "tcp" => Transport::Tcp,
+        "both" => Transport::Both,
+        other => {
+            if other != "udp" {
+                eprintln!("unknown --transport {other:?}, using udp");
+            }
+            Transport::Udp
+        }
+    }
+}
+
+pub fn parse_token_hex(text: &str) -> Option<[u8; winw_net::crypto::RELAY_TOKEN_LEN]> {
+    let bytes = crate::state::decode_hex(text.trim());
+    let bytes = bytes?;
+    if bytes.len() != winw_net::crypto::RELAY_TOKEN_LEN {
+        return None;
+    }
+    let mut out = [0u8; winw_net::crypto::RELAY_TOKEN_LEN];
+    out.copy_from_slice(&bytes);
+    Some(out)
+}
+
+pub fn parse_boot_peer(text: &str) -> Result<BootPeer, AppError> {
+    let (transport, rest) = if let Some(rest) = text.strip_prefix("tcp://") {
+        (Some(Transport::Tcp), rest)
+    } else if let Some(rest) = text.strip_prefix("udp://") {
+        (Some(Transport::Udp), rest)
+    } else {
+        (None, text)
+    };
+    let addr = rest
+        .parse::<SocketAddr>()
+        .map_err(|_| AppError::BadPeer(text.to_owned()))?;
+    Ok(match transport {
+        Some(transport) => BootPeer::over(addr, transport),
+        None => BootPeer::plain(addr),
+    })
+}
+
 fn spawn_node(
     state: &Path,
     peer: &[String],
     key: Option<&str>,
     ca: Option<&str>,
+    transport: &str,
+    relay_token: Option<&str>,
 ) -> Result<Node, AppError> {
     let mut peer_addrs = Vec::new();
     for text in peer {
-        peer_addrs.push(
-            text.parse::<SocketAddr>()
-                .map_err(|_| AppError::BadPeer(text.clone()))?,
-        );
+        peer_addrs.push(parse_boot_peer(text)?);
     }
     let node_state = load_or_create(state, None);
     let pki = pki_parts(ca, &node_state)?;
+    let token = match relay_token {
+        Some(text) => match parse_token_hex(text) {
+            Some(token) => Some(token),
+            None => {
+                return Err(AppError::Io(
+                    "--relay-token expects 32 hex chars (16 bytes)".into(),
+                ))
+            }
+        },
+        None => node_state.relay_token,
+    };
     Node::start(NodeBuilder {
         wid: node_state.wid,
         alias: node_state.alias,
@@ -313,8 +425,8 @@ fn spawn_node(
         cert: pki.cert,
         bind: Vec::new(),
         relay: false,
-        relay_token: None,
-        transport: Transport::Udp,
+        relay_token: token,
+        transport: parse_transport(transport),
     })
     .map_err(|e| AppError::Io(format!("failed to start node: {e}")))
 }

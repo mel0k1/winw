@@ -10,7 +10,7 @@ use winw_core::packet::{Body, Kind, Packet};
 use winw_core::wid::Wid;
 use winw_net::hub::{MemoryHub, MemoryLink};
 use winw_net::link::Link;
-use winw_net::node::{Event, Mode, Node, NodeBuilder, Transport};
+use winw_net::node::{BootPeer, Event, Mode, Node, NodeBuilder, Transport};
 use winw_net::table::PeerInfo;
 
 type WireCapture = Arc<Mutex<Vec<(SocketAddr, Vec<u8>)>>>;
@@ -124,7 +124,9 @@ fn build(
         wid: Wid::random(),
         alias: alias.to_owned(),
         port,
-        peer: peer.map(|addr| vec![addr]).unwrap_or_default(),
+        peer: peer
+            .map(|addr| vec![BootPeer::plain(addr)])
+            .unwrap_or_default(),
         discovery: false,
         hello_period: Duration::from_millis(200),
         link: Some(Arc::new(hub.attach(port))),
@@ -555,7 +557,7 @@ fn direct_path_beats_relay() {
         wid: Wid::random(),
         alias: "alpha".to_owned(),
         port: 21042,
-        peer: vec![relay_addr],
+        peer: vec![BootPeer::plain(relay_addr)],
         discovery: false,
         hello_period: Duration::from_millis(200),
         link: Some(wire),
@@ -656,7 +658,7 @@ fn rely_fails_over_between_relays() {
         wid: Wid::random(),
         alias: "alpha".to_owned(),
         port: 21048,
-        peer: vec![boot1, boot2],
+        peer: vec![BootPeer::plain(boot1), BootPeer::plain(boot2)],
         discovery: false,
         hello_period: Duration::from_millis(200),
         link: Some(Arc::new(left.attach(21048))),
@@ -674,7 +676,7 @@ fn rely_fails_over_between_relays() {
         wid: Wid::random(),
         alias: "beta".to_owned(),
         port: 21049,
-        peer: vec![right1, right2],
+        peer: vec![BootPeer::plain(right1), BootPeer::plain(right2)],
         discovery: false,
         hello_period: Duration::from_millis(200),
         link: Some(Arc::new(right.attach(21049))),
@@ -723,7 +725,7 @@ fn pki_node(
     hub: &Arc<MemoryHub>,
     port: u16,
     alias: &str,
-    peer: Vec<SocketAddr>,
+    peer: Vec<BootPeer>,
     spec: &PkiSpec,
 ) -> Node {
     let cert = winw_net::crypto::sign_cert(
@@ -802,7 +804,7 @@ fn relay_chain_delivers_across_two_relays() {
         wid: Wid::random(),
         alias: "chain-a".into(),
         port: 21073,
-        peer: vec![r1_addr],
+        peer: vec![BootPeer::plain(r1_addr)],
         discovery: false,
         hello_period: Duration::from_millis(200),
         link: Some(Arc::new(hub.attach(21073))),
@@ -820,7 +822,7 @@ fn relay_chain_delivers_across_two_relays() {
         wid: Wid::random(),
         alias: "chain-b".into(),
         port: 21074,
-        peer: vec![r2_addr],
+        peer: vec![BootPeer::plain(r2_addr)],
         discovery: false,
         hello_period: Duration::from_millis(200),
         link: Some(Arc::new(hub.attach(21074))),
@@ -930,7 +932,7 @@ fn paths_rank_by_measured_rtt() {
         wid: Wid::random(),
         alias: "peer-b".into(),
         port: 21083,
-        peer: vec![r1_addr, r2_addr],
+        peer: vec![BootPeer::plain(r1_addr), BootPeer::plain(r2_addr)],
         discovery: false,
         hello_period: Duration::from_millis(200),
         link: Some(Arc::new(b_link)),
@@ -949,7 +951,7 @@ fn paths_rank_by_measured_rtt() {
         wid: Wid::random(),
         alias: "peer-a".into(),
         port: 21084,
-        peer: vec![r1_addr, r2_addr],
+        peer: vec![BootPeer::plain(r1_addr), BootPeer::plain(r2_addr)],
         discovery: false,
         hello_period: Duration::from_millis(200),
         link: Some(Arc::new(PerAddrDelayLink {
@@ -1038,7 +1040,9 @@ fn relay_token_rejects_non_holders() {
         wid: Wid::random(),
         alias: "stranger".into(),
         port: 21092,
-        peer: vec!["127.0.0.1:21091".parse().expect("relay addr")],
+        peer: vec![BootPeer::plain(
+            "127.0.0.1:21091".parse().expect("relay addr"),
+        )],
         discovery: false,
         hello_period: Duration::from_millis(200),
         link: Some(Arc::new(hub.attach(21092))),
@@ -1096,7 +1100,9 @@ fn relay_token_holders_cross_the_relay() {
                 wid: Wid::random(),
                 alias: alias.to_owned(),
                 port,
-                peer: vec!["127.0.0.1:21093".parse().expect("relay addr")],
+                peer: vec![BootPeer::plain(
+                    "127.0.0.1:21093".parse().expect("relay addr"),
+                )],
                 discovery: false,
                 hello_period: Duration::from_millis(200),
                 link: Some(Arc::new(hub.attach(port))),
@@ -1137,9 +1143,9 @@ fn relay_cycle_flood_terminates() {
     };
     let mut nodes = Vec::new();
     for (index, port) in ports.iter().enumerate() {
-        let peers: Vec<SocketAddr> = (0..3)
+        let peers: Vec<BootPeer> = (0..3)
             .filter(|other| *other != index)
-            .map(addr_of)
+            .map(|other| BootPeer::plain(addr_of(other)))
             .collect();
         let node = Node::start(NodeBuilder {
             wid: Wid::random(),
@@ -1199,7 +1205,7 @@ fn pki_nodes_exchange_messages() {
         &hub,
         21062,
         "beta",
-        vec![addr],
+        vec![BootPeer::plain(addr)],
         &PkiSpec {
             ca_pub,
             ca_secret: ca_secret.clone(),
@@ -1243,7 +1249,7 @@ fn pki_rejects_expired_certificate() {
         &hub,
         21066,
         "beta",
-        vec![addr],
+        vec![BootPeer::plain(addr)],
         &PkiSpec {
             ca_pub,
             ca_secret,
@@ -1286,7 +1292,7 @@ fn pki_rejects_foreign_ca() {
         &hub,
         21064,
         "beta",
-        vec![addr],
+        vec![BootPeer::plain(addr)],
         &PkiSpec {
             ca_pub: good_pub,
             ca_secret: evil_ca,
