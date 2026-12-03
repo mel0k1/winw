@@ -114,7 +114,7 @@ A packet starts with a 22-byte header: the `WNW` magic, version, kind, flags, se
 
 ## relay
 
-A node started with `--relay` forwards packets addressed to others: clients with `--peer <relay addr>` meet across networks through it, and every conversation stays encrypted end to end - the relay passes foreign packets body-forward, holding no session keys for other pairs. `--peer` may repeat: a node keeps up to four paths per peer, prefers the direct one, and RELY sends walk the paths in order, penalizing silent ones - a relay that dies between the health check and the message does not drop delivery. Relays forward hellos to each other, so chains of several relays build themselves. Forwarding rules and limitations (symmetric NAT, trusting the relay as a group member) live in [docs/PROTOCOL.md](docs/PROTOCOL.md) (Russian for now).
+A node started with `--relay` forwards packets addressed to others: clients with `--peer <relay addr>` meet across networks through it, and every conversation stays encrypted end to end - the relay passes foreign packets body-forward, holding no session keys for other pairs. `--peer` may repeat: a node keeps up to four paths per peer, prefers the direct one, and RELY sends walk the paths in order, penalizing silent ones - a relay that dies between the health check and the message does not drop delivery. Relays forward hellos to each other with (WID, nonce) deduplication and an eight-hop TTL, so chains of several relays build themselves while relay cycles cannot drown the network in copies. Forwarding rules and limitations (symmetric NAT, trusting the relay as a group member) live in [docs/PROTOCOL.md](docs/PROTOCOL.md) (Russian for now).
 
 ## pki
 
