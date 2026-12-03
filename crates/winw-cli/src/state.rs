@@ -264,7 +264,6 @@ mod tests {
         let state = load_or_create(&path, Some("renamed"));
         assert_eq!(state.relay_token, Some(token));
         assert_eq!(state.alias, "renamed");
-        // a malformed token line is ignored on load
         fs::write(&path, format!("{}\ntoken:abcd\n", state.wid.encode())).unwrap();
         assert!(load_or_create(&path, None).relay_token.is_none());
         set_relay_token(&path, Some(token));

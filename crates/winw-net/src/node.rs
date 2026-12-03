@@ -171,8 +171,6 @@ pub struct Certificate {
 
 pub use crate::Transport;
 
-/// One boot peer: an address plus an optional transport hint. Without a hint
-/// the node says hello over both transports and lets the answers teach it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BootPeer {
     pub addr: SocketAddr,
@@ -248,9 +246,6 @@ impl Node {
             data_links.push((is_v4, tag, link.clone()));
         } else {
             for host in &requested {
-                // in Both mode the tcp listener must share the udp port of its
-                // family, or peers booting on a wildcard port would learn an
-                // address only one transport listens on
                 let mut family_port = builder.port;
                 for tag in transports_bound {
                     let link = match tag {
