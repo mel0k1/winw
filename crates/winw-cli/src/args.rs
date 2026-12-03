@@ -32,6 +32,10 @@ pub enum Command {
         ca: PathBuf,
         #[arg(long, default_value = "winw-node.state")]
         state: PathBuf,
+        #[arg(long, default_value_t = 2592000)]
+        ttl_secs: u64,
+        #[arg(long)]
+        rotate: bool,
     },
     Id {
         #[arg(long, default_value = "winw-node.state")]

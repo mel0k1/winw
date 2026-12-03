@@ -6,7 +6,7 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 
 use winw_core::chunk;
 use winw_net::crypto;
-use winw_net::node::{Mode, NetError, Node, NodeBuilder, HELLO_PERIOD};
+use winw_net::node::{Certificate, Mode, NetError, Node, NodeBuilder, HELLO_PERIOD};
 use winw_net::table::PeerInfo;
 
 use crate::args::{Command, ModeArg, EPHEMERAL_PORT};
@@ -55,7 +55,12 @@ pub fn run(command: Command) -> Result<(), AppError> {
             println!("CA secret saved to {}", out.display());
             Ok(())
         }
-        Command::Cert { ca, state } => {
+        Command::Cert {
+            ca,
+            state,
+            ttl_secs,
+            rotate,
+        } => {
             let secret_text = std::fs::read_to_string(&ca).map_err(|error| {
                 AppError::Io(format!(
                     "failed to read CA secret {}: {error}",
@@ -66,24 +71,38 @@ pub fn run(command: Command) -> Result<(), AppError> {
                 .ok_or_else(|| AppError::Io("CA secret file must hold 64 hex chars".into()))?;
             let ca_key = SigningKey::from_bytes(&secret);
             let node_state = load_or_create(&state, None);
-            let id_secret = node_state
-                .id_secret
-                .unwrap_or_else(|| crypto::identity_key().to_bytes());
+            let id_secret = match node_state.id_secret {
+                Some(secret) if !rotate => secret,
+                _ => crypto::identity_key().to_bytes(),
+            };
             let id_pub = SigningKey::from_bytes(&id_secret)
                 .verifying_key()
                 .to_bytes();
-            let cert = crypto::sign_cert(&ca_key, node_state.wid, &id_pub);
+            let now = crypto::now_secs();
+            let cert_from = now.saturating_sub(5);
+            let cert_until = now.saturating_add(ttl_secs.max(60));
+            let cert = crypto::sign_cert(&ca_key, node_state.wid, &id_pub, cert_from, cert_until);
             save_identity(
                 &state,
                 &node_state.wid,
                 &node_state.alias,
                 &id_secret,
                 &cert,
+                cert_from,
+                cert_until,
             );
+            let mode = if rotate {
+                "rotated identity"
+            } else {
+                "certificate"
+            };
             println!(
-                "certificate issued for {} ({}) into {}",
+                "{mode} issued for {} ({}), valid {}..{} ({}s) into {}",
                 node_state.wid,
                 node_state.alias,
+                cert_from,
+                cert_until,
+                cert_until - cert_from,
                 state.display()
             );
             Ok(())
@@ -286,7 +305,7 @@ fn spawn_node(
 pub struct PkiParts {
     pub ca: Option<VerifyingKey>,
     pub identity: Option<SigningKey>,
-    pub cert: Option<[u8; 64]>,
+    pub cert: Option<Certificate>,
 }
 
 pub fn pki_parts(
@@ -314,10 +333,36 @@ pub fn pki_parts(
             "PKI mode needs a certificate, run `winw cert --ca <secret file>` first".into(),
         ));
     };
+    let Some(cert_from) = node_state.cert_from else {
+        return Err(AppError::Io(
+            "state file predates short-lived certificates, run `winw cert --ca <secret file>` again".into(),
+        ));
+    };
+    let Some(cert_until) = node_state.cert_until else {
+        return Err(AppError::Io(
+            "state file predates short-lived certificates, run `winw cert --ca <secret file>` again".into(),
+        ));
+    };
+    let now = crypto::now_secs();
+    if now > cert_until.saturating_add(crypto::CERT_GRACE_SECS) {
+        return Err(AppError::Io(format!(
+            "certificate expired at {cert_until}, run `winw cert --ca <secret file>` to reissue"
+        )));
+    }
+    if now + 86400 > cert_until {
+        eprintln!(
+            "warning: certificate expires in {} seconds, reissue with `winw cert` before it lapses",
+            cert_until.saturating_sub(now)
+        );
+    }
     Ok(PkiParts {
         ca: Some(ca_key),
         identity: Some(SigningKey::from_bytes(&secret)),
-        cert: Some(cert),
+        cert: Some(Certificate {
+            sig: cert,
+            from: cert_from,
+            until: cert_until,
+        }),
     })
 }
 

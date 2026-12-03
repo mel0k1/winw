@@ -694,6 +694,8 @@ struct PkiSpec {
     ca_secret: ed25519_dalek::SigningKey,
     identity: ed25519_dalek::SigningKey,
     wid: Wid,
+    cert_from: u64,
+    cert_until: u64,
 }
 
 fn pki_node(
@@ -707,6 +709,8 @@ fn pki_node(
         &spec.ca_secret,
         spec.wid,
         &spec.identity.verifying_key().to_bytes(),
+        spec.cert_from,
+        spec.cert_until,
     );
     Node::start(NodeBuilder {
         wid: spec.wid,
@@ -719,7 +723,11 @@ fn pki_node(
         key: None,
         ca: Some(spec.ca_pub),
         identity: Some(spec.identity.clone()),
-        cert: Some(cert),
+        cert: Some(winw_net::node::Certificate {
+            sig: cert,
+            from: spec.cert_from,
+            until: spec.cert_until,
+        }),
         bind: None,
         relay: false,
     })
@@ -740,6 +748,8 @@ fn pki_nodes_exchange_messages() {
             ca_secret: ca_secret.clone(),
             identity: winw_net::crypto::identity_key(),
             wid: Wid::random(),
+            cert_from: winw_net::crypto::now_secs().saturating_sub(5),
+            cert_until: winw_net::crypto::now_secs() + 3600,
         },
     );
     let addr = a.data_addr().expect("memory addr");
@@ -753,6 +763,8 @@ fn pki_nodes_exchange_messages() {
             ca_secret: ca_secret.clone(),
             identity: winw_net::crypto::identity_key(),
             wid: Wid::random(),
+            cert_from: winw_net::crypto::now_secs().saturating_sub(5),
+            cert_until: winw_net::crypto::now_secs() + 3600,
         },
     );
     let target = wait_peer(&a, &b, Duration::from_secs(5));
@@ -761,6 +773,49 @@ fn pki_nodes_exchange_messages() {
     let (src, data) = wait_message(&b, Duration::from_secs(10));
     assert_eq!(src, a.wid());
     assert_eq!(data, b"pki hello".to_vec());
+    a.shutdown();
+    b.shutdown();
+}
+
+#[test]
+fn pki_rejects_expired_certificate() {
+    let hub = MemoryHub::new(0);
+    let (ca_secret, ca_pub) = winw_net::crypto::ca_keypair();
+    let now = winw_net::crypto::now_secs();
+    let a = pki_node(
+        &hub,
+        21065,
+        "alpha",
+        Vec::new(),
+        &PkiSpec {
+            ca_pub,
+            ca_secret: ca_secret.clone(),
+            identity: winw_net::crypto::identity_key(),
+            wid: Wid::random(),
+            cert_from: now.saturating_sub(600),
+            cert_until: now.saturating_sub(300),
+        },
+    );
+    let addr = a.data_addr().expect("memory addr");
+    let b = pki_node(
+        &hub,
+        21066,
+        "beta",
+        vec![addr],
+        &PkiSpec {
+            ca_pub,
+            ca_secret,
+            identity: winw_net::crypto::identity_key(),
+            wid: Wid::random(),
+            cert_from: now.saturating_sub(600),
+            cert_until: now.saturating_sub(300),
+        },
+    );
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(
+        a.peer(b.wid()).is_none(),
+        "expired certificate must not confirm"
+    );
     a.shutdown();
     b.shutdown();
 }
@@ -780,6 +835,8 @@ fn pki_rejects_foreign_ca() {
             ca_secret: good_ca,
             identity: winw_net::crypto::identity_key(),
             wid: Wid::random(),
+            cert_from: winw_net::crypto::now_secs().saturating_sub(5),
+            cert_until: winw_net::crypto::now_secs() + 3600,
         },
     );
     let addr = a.data_addr().expect("memory addr");
@@ -793,6 +850,8 @@ fn pki_rejects_foreign_ca() {
             ca_secret: evil_ca,
             identity: winw_net::crypto::identity_key(),
             wid: Wid::random(),
+            cert_from: winw_net::crypto::now_secs().saturating_sub(5),
+            cert_until: winw_net::crypto::now_secs() + 3600,
         },
     );
     std::thread::sleep(Duration::from_millis(1200));

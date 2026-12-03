@@ -122,7 +122,7 @@ A passphrase only tells "ours vs theirs". The `--ca <hex>` flag switches to cert
 
 ## what is missing
 
-In phrase mode peer identity can be proven no stronger than phrase knowledge - the `--ca` mode adds personal identities, but compromising the CA key compromises the whole group, and there is no certificate revocation. Path choice is rough: path class and hello freshness, without measuring bandwidth per path. Congestion control is rough: the window halves only on silent blocks and repair-round gaps, without telling link load apart from host jitter. One socket per node: IPv4 and IPv6 are not served simultaneously, `--bind` or the first `--peer` picks the family.
+In phrase mode peer identity can be proven no stronger than phrase knowledge - the `--ca` mode adds personal identities, but compromising the CA key compromises the whole group. Certificates are short-lived: `winw cert --rotate` reissues with a fresh identity key and window, and the receiver drops expired certificates against its own clock, so a stolen key-and-cert pair works only until the window ends - there is still no revocation list or online CA. Path choice is rough: path class and hello freshness, without measuring bandwidth per path. Congestion control is rough: the window halves only on silent blocks and repair-round gaps, without telling link load apart from host jitter. One socket per node: IPv4 and IPv6 are not served simultaneously, `--bind` or the first `--peer` picks the family.
 
 ## license
 

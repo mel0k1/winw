@@ -3,7 +3,7 @@ use std::fmt;
 use crate::wid::{Wid, WID_BYTES};
 
 pub const MAGIC: u16 = 0x574e;
-pub const VERSION: u8 = 5;
+pub const VERSION: u8 = 6;
 pub const FLAG_RELY: u8 = 0x01;
 pub const FLAG_COMPRESSED: u8 = 0x02;
 pub const HEADER_LEN: usize = 22;
@@ -72,6 +72,8 @@ pub enum Body<'a> {
         id_pub: [u8; HANDSHAKE_ID_LEN],
         cert: [u8; HANDSHAKE_CERT_LEN],
         sig: [u8; HANDSHAKE_SIG_LEN],
+        cert_from: u64,
+        cert_until: u64,
     },
     Ping,
     Pong,
@@ -184,6 +186,8 @@ impl Packet<'_> {
                 id_pub,
                 cert,
                 sig,
+                cert_from,
+                cert_until,
             } => {
                 let bytes = alias.as_bytes();
                 if bytes.len() > ALIAS_MAX {
@@ -197,6 +201,8 @@ impl Packet<'_> {
                 out.extend_from_slice(id_pub);
                 out.extend_from_slice(cert);
                 out.extend_from_slice(sig);
+                out.extend_from_slice(&cert_from.to_be_bytes());
+                out.extend_from_slice(&cert_until.to_be_bytes());
             }
             Body::Ping | Body::Pong | Body::Bye => {}
         }
@@ -264,7 +270,8 @@ impl Packet<'_> {
                     + HANDSHAKE_EPH_LEN
                     + HANDSHAKE_ID_LEN
                     + HANDSHAKE_CERT_LEN
-                    + HANDSHAKE_SIG_LEN;
+                    + HANDSHAKE_SIG_LEN
+                    + 16;
                 if alias_len > ALIAS_MAX || rest.len() < body_len {
                     return Err(PacketError::BadBody);
                 }
@@ -303,8 +310,29 @@ impl Packet<'_> {
                             + HANDSHAKE_ID_LEN
                             + HANDSHAKE_CERT_LEN],
                 );
+                let sig_end = body_len - 16;
                 let mut sig = [0u8; HANDSHAKE_SIG_LEN];
-                sig.copy_from_slice(&rest[body_len - HANDSHAKE_SIG_LEN..body_len]);
+                sig.copy_from_slice(&rest[sig_end - HANDSHAKE_SIG_LEN..sig_end]);
+                let cert_from = u64::from_be_bytes([
+                    rest[sig_end],
+                    rest[sig_end + 1],
+                    rest[sig_end + 2],
+                    rest[sig_end + 3],
+                    rest[sig_end + 4],
+                    rest[sig_end + 5],
+                    rest[sig_end + 6],
+                    rest[sig_end + 7],
+                ]);
+                let cert_until = u64::from_be_bytes([
+                    rest[sig_end + 8],
+                    rest[sig_end + 9],
+                    rest[sig_end + 10],
+                    rest[sig_end + 11],
+                    rest[sig_end + 12],
+                    rest[sig_end + 13],
+                    rest[sig_end + 14],
+                    rest[sig_end + 15],
+                ]);
                 Body::Hello {
                     alias: std::str::from_utf8(&rest[1..alias_end])
                         .map_err(|_| PacketError::BadAlias)?,
@@ -314,6 +342,8 @@ impl Packet<'_> {
                     id_pub,
                     cert,
                     sig,
+                    cert_from,
+                    cert_until,
                 }
             }
             Kind::Ping => Body::Ping,
@@ -389,6 +419,8 @@ mod tests {
                     id_pub: [13; HANDSHAKE_ID_LEN],
                     cert: [15; HANDSHAKE_CERT_LEN],
                     sig: [17; HANDSHAKE_SIG_LEN],
+                    cert_from: 100,
+                    cert_until: 200,
                 },
             ),
             (Kind::Bye, Body::Bye),
@@ -451,6 +483,8 @@ mod tests {
                 id_pub: [0; HANDSHAKE_ID_LEN],
                 cert: [0; HANDSHAKE_CERT_LEN],
                 sig: [0; HANDSHAKE_SIG_LEN],
+                cert_from: 0,
+                cert_until: 0,
             },
         );
         assert_eq!(packet.encode_to_vec().unwrap_err(), PacketError::BadAlias);
@@ -494,6 +528,8 @@ mod tests {
                 id_pub: [0; HANDSHAKE_ID_LEN],
                 cert: [0; HANDSHAKE_CERT_LEN],
                 sig: [0; HANDSHAKE_SIG_LEN],
+                cert_from: 0,
+                cert_until: 0,
             },
         );
         let bytes = packet.encode_to_vec().unwrap();

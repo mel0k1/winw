@@ -127,7 +127,7 @@ struct Shared {
     key: Option<[u8; KEY_LEN]>,
     ca: Option<VerifyingKey>,
     identity: Option<SigningKey>,
-    cert: Option<[u8; 64]>,
+    cert: Option<Certificate>,
     eph_sec: [u8; KEY_LEN],
     eph_pub: [u8; KEY_LEN],
     gateways: Vec<SocketAddr>,
@@ -138,6 +138,13 @@ struct Shared {
     seq: AtomicU32,
     tx_bytes: AtomicU64,
     rx_bytes: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Certificate {
+    pub sig: [u8; 64],
+    pub from: u64,
+    pub until: u64,
 }
 
 pub struct NodeBuilder {
@@ -151,7 +158,7 @@ pub struct NodeBuilder {
     pub key: Option<[u8; KEY_LEN]>,
     pub ca: Option<VerifyingKey>,
     pub identity: Option<SigningKey>,
-    pub cert: Option<[u8; 64]>,
+    pub cert: Option<Certificate>,
     pub bind: Option<IpAddr>,
     pub relay: bool,
 }
@@ -982,6 +989,8 @@ impl Shared {
             id_pub,
             cert,
             sig,
+            cert_from,
+            cert_until,
         } = &packet.body
         else {
             return;
@@ -990,7 +999,10 @@ impl Shared {
             let Ok(id) = VerifyingKey::from_bytes(id_pub) else {
                 return;
             };
-            if !crypto::verify_cert(ca, packet.src, id_pub, cert) {
+            if !crypto::cert_in_window(*cert_from, *cert_until, crypto::now_secs()) {
+                return;
+            }
+            if !crypto::verify_cert(ca, packet.src, id_pub, *cert_from, *cert_until, cert) {
                 return;
             }
             if !crypto::verify_hello_sig(&id, packet.src, packet.dst, nonce, alias, eph, sig) {
@@ -1221,7 +1233,10 @@ impl Shared {
             let sig =
                 crypto::sign_hello(identity, self.wid, to, &nonce, &self.alias, &self.eph_pub);
             let id_pub = identity.verifying_key().to_bytes();
-            let cert = self.cert.unwrap_or([0u8; 64]);
+            let (cert, cert_from, cert_until) = match self.cert {
+                Some(certificate) => (certificate.sig, certificate.from, certificate.until),
+                None => ([0u8; 64], 0, 0),
+            };
             Body::Hello {
                 alias: &self.alias,
                 nonce,
@@ -1230,6 +1245,8 @@ impl Shared {
                 id_pub,
                 cert,
                 sig,
+                cert_from,
+                cert_until,
             }
         } else {
             let auth = match &self.key {
@@ -1246,6 +1263,8 @@ impl Shared {
                 id_pub: [0u8; 32],
                 cert: [0u8; 64],
                 sig: [0u8; 64],
+                cert_from: 0,
+                cert_until: 0,
             }
         }
     }

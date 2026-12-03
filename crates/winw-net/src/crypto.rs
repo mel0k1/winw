@@ -81,22 +81,44 @@ pub fn identity_key() -> SigningKey {
     SigningKey::generate(&mut OsRng)
 }
 
-fn cert_message(wid: Wid, id_pub: &[u8; KEY_LEN]) -> Vec<u8> {
-    let mut message = b"winw-cert-v1".to_vec();
+pub const CERT_GRACE_SECS: u64 = 30;
+
+fn cert_message(wid: Wid, id_pub: &[u8; KEY_LEN], from: u64, until: u64) -> Vec<u8> {
+    let mut message = b"winw-cert-v2".to_vec();
+    message.extend_from_slice(&from.to_be_bytes());
+    message.extend_from_slice(&until.to_be_bytes());
     message.extend_from_slice(&wid.as_bytes());
     message.extend_from_slice(id_pub);
     message
 }
 
-pub fn sign_cert(ca: &SigningKey, wid: Wid, id_pub: &[u8; KEY_LEN]) -> [u8; 64] {
-    ca.sign(&cert_message(wid, id_pub)).to_bytes()
+pub fn sign_cert(
+    ca: &SigningKey,
+    wid: Wid,
+    id_pub: &[u8; KEY_LEN],
+    from: u64,
+    until: u64,
+) -> [u8; 64] {
+    ca.sign(&cert_message(wid, id_pub, from, until)).to_bytes()
 }
 
-pub fn verify_cert(ca: &VerifyingKey, wid: Wid, id_pub: &[u8; KEY_LEN], cert: &[u8; 64]) -> bool {
+pub fn cert_in_window(from: u64, until: u64, now: u64) -> bool {
+    now + CERT_GRACE_SECS >= from && now <= until + CERT_GRACE_SECS
+}
+
+pub fn verify_cert(
+    ca: &VerifyingKey,
+    wid: Wid,
+    id_pub: &[u8; KEY_LEN],
+    from: u64,
+    until: u64,
+    cert: &[u8; 64],
+) -> bool {
     let Ok(signature) = Signature::from_slice(cert) else {
         return false;
     };
-    ca.verify(&cert_message(wid, id_pub), &signature).is_ok()
+    ca.verify(&cert_message(wid, id_pub, from, until), &signature)
+        .is_ok()
 }
 
 fn identity_message(
@@ -404,13 +426,29 @@ mod tests {
         let identity = identity_key();
         let id_pub = identity.verifying_key().to_bytes();
         let wid = Wid::from_bytes([1; WID_BYTES]);
-        let cert = sign_cert(&ca, wid, &id_pub);
-        assert!(verify_cert(&ca_pub, wid, &id_pub, &cert));
-        assert!(!verify_cert(&wrong_pub, wid, &id_pub, &cert));
+        let (from, until) = (1000u64, 2000u64);
+        let cert = sign_cert(&ca, wid, &id_pub, from, until);
+        assert!(verify_cert(&ca_pub, wid, &id_pub, from, until, &cert));
+        assert!(!verify_cert(&wrong_pub, wid, &id_pub, from, until, &cert));
         let other_wid = Wid::from_bytes([2; WID_BYTES]);
-        assert!(!verify_cert(&ca_pub, other_wid, &id_pub, &cert));
+        assert!(!verify_cert(
+            &ca_pub, other_wid, &id_pub, from, until, &cert
+        ));
         let other_id = identity_key().verifying_key().to_bytes();
-        assert!(!verify_cert(&ca_pub, wid, &other_id, &cert));
+        assert!(!verify_cert(&ca_pub, wid, &other_id, from, until, &cert));
+        assert!(!verify_cert(&ca_pub, wid, &id_pub, from + 1, until, &cert));
+        assert!(!verify_cert(&ca_pub, wid, &id_pub, from, until - 1, &cert));
+    }
+
+    #[test]
+    fn cert_window_checks_clock_with_grace() {
+        assert!(cert_in_window(1000, 2000, 1000));
+        assert!(cert_in_window(1000, 2000, 1500));
+        assert!(cert_in_window(1000, 2000, 2030), "grace covers mild skew");
+        assert!(!cert_in_window(1000, 2000, 2031));
+        assert!(cert_in_window(1000, 2000, 999), "grace covers mild skew");
+        assert!(cert_in_window(1000, 2000, 970), "grace edge is inclusive");
+        assert!(!cert_in_window(1000, 2000, 968));
     }
 
     #[test]
