@@ -1,6 +1,8 @@
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -8,6 +10,44 @@ use winw_core::wid::Wid;
 use winw_net::hub::MemoryHub;
 use winw_net::link::Link;
 use winw_net::node::{Event, Mode, Node, NodeBuilder};
+
+static MEASURING: AtomicBool = AtomicBool::new(false);
+static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+
+struct Counting;
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if MEASURING.load(Ordering::Relaxed) {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
+        System.alloc(layout)
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        System.dealloc(ptr, layout)
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        System.realloc(ptr, layout, new_size)
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+fn send_allocations(
+    node: &Node,
+    target: &winw_net::table::PeerInfo,
+    mode: Mode,
+    data: &[u8],
+) -> u64 {
+    std::thread::sleep(Duration::from_millis(300));
+    ALLOCATIONS.store(0, Ordering::Relaxed);
+    MEASURING.store(true, Ordering::Relaxed);
+    node.send_message(target.clone(), data, mode)
+        .expect("bench send");
+    MEASURING.store(false, Ordering::Relaxed);
+    ALLOCATIONS.load(Ordering::Relaxed)
+}
 
 const PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 const ONE_WAY_DELAY: Duration = Duration::from_millis(10);
@@ -80,7 +120,13 @@ impl Link for DelayedLink {
     }
 }
 
-fn start_node(hub: &Arc<MemoryHub>, port: u16, alias: &str, peer: Option<SocketAddr>) -> Node {
+fn start_node(
+    hub: &Arc<MemoryHub>,
+    port: u16,
+    alias: &str,
+    peer: Option<SocketAddr>,
+    key: Option<[u8; 32]>,
+) -> Node {
     let inner: Arc<dyn Link> = Arc::new(hub.attach(port));
     Node::start(NodeBuilder {
         wid: Wid::random(),
@@ -90,7 +136,7 @@ fn start_node(hub: &Arc<MemoryHub>, port: u16, alias: &str, peer: Option<SocketA
         discovery: false,
         hello_period: Duration::from_millis(200),
         link: Some(Arc::new(DelayedLink::new(inner, ONE_WAY_DELAY))),
-        key: None,
+        key,
         ca: None,
         identity: None,
         cert: None,
@@ -114,14 +160,24 @@ fn wait_message(node: &Node, timeout: Duration) -> Vec<u8> {
 
 fn main() {
     let hub = MemoryHub::new(0);
-    let a = start_node(&hub, 24001, "bench-a", None);
+    let a = start_node(&hub, 24001, "bench-a", None, None);
     let addr = a.data_addr().expect("data addr");
-    let b = start_node(&hub, 24002, "bench-b", Some(addr));
+    let b = start_node(&hub, 24002, "bench-b", Some(addr), None);
     let target = a
         .wait_peer(b.wid(), Duration::from_secs(5))
         .expect("peer discovered");
     let wid = target.wid;
-    let payload: Vec<u8> = (0..PAYLOAD_BYTES).map(|i| (i % 251) as u8).collect();
+    let payload: Vec<u8> = {
+        let mut state = 0x1234_5678_9abc_def0u64;
+        (0..PAYLOAD_BYTES)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            })
+            .collect()
+    };
     for round in 1..=3 {
         let started = Instant::now();
         a.send_message(target.clone(), &payload, Mode::Rely)
@@ -139,6 +195,25 @@ fn main() {
             println!("  window: {} blocks, srtt: {}", info.cwnd, srtt);
         }
     }
+    let datagrams = PAYLOAD_BYTES / 1024;
+    let rely_allocs = send_allocations(&a, &target, Mode::Rely, &payload);
+    println!("plain rely send allocations: {rely_allocs} for {datagrams} datagrams");
+    let push_allocs = send_allocations(&a, &target, Mode::Fast, &payload);
+    println!("plain push send allocations: {push_allocs} for {datagrams} datagrams");
+
+    let ka = start_node(&hub, 24003, "bench-key-a", None, Some([7u8; 32]));
+    let kaddr = ka.data_addr().expect("keyed addr");
+    let kb = start_node(&hub, 24004, "bench-key-b", Some(kaddr), Some([7u8; 32]));
+    let ktarget = ka
+        .wait_peer(kb.wid(), Duration::from_secs(5))
+        .expect("keyed peer discovered");
+    std::thread::sleep(Duration::from_millis(200));
+    let k_rely = send_allocations(&ka, &ktarget, Mode::Rely, &payload);
+    println!("keyed rely send allocations: {k_rely} for {datagrams} datagrams");
+    let k_push = send_allocations(&ka, &ktarget, Mode::Fast, &payload);
+    println!("keyed push send allocations: {k_push} for {datagrams} datagrams");
     b.shutdown();
     a.shutdown();
+    kb.shutdown();
+    ka.shutdown();
 }

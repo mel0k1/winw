@@ -23,6 +23,13 @@ pub const HELLO_PERIOD: Duration = Duration::from_secs(3);
 pub const MAX_RELAY_HOPS: u8 = 8;
 
 type SeenCache = HashMap<(Wid, [u8; HANDSHAKE_NONCE_LEN]), Instant>;
+
+thread_local! {
+    static PACKET_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        std::cell::RefCell::new(Vec::with_capacity(MAX_DATAGRAM + 64));
+    static SEAL_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        std::cell::RefCell::new(Vec::with_capacity(MAX_DATAGRAM + 64));
+}
 pub const SWEEP_PERIOD: Duration = Duration::from_secs(2);
 pub const PARTIAL_TTL: Duration = Duration::from_secs(30);
 pub const RTO_INITIAL: Duration = Duration::from_millis(150);
@@ -457,19 +464,23 @@ impl Node {
 
     fn send_seg(&self, wire: &Wire, index: u16, rely: bool) {
         let plain = chunk::slice_seg(wire.data, index);
-        let payload = match &self.shared.key {
-            Some(_) => {
-                let Some(session) = self
-                    .shared
-                    .sessions
-                    .lock()
-                    .unwrap()
-                    .get(&wire.peer.wid)
-                    .copied()
-                else {
-                    return;
-                };
-                crypto::seal(
+        let keyed = self.shared.key.is_some();
+        if keyed {
+            let Some(session) = self
+                .shared
+                .sessions
+                .lock()
+                .unwrap()
+                .get(&wire.peer.wid)
+                .copied()
+            else {
+                return;
+            };
+            SEAL_SCRATCH.with(|scratch| {
+                let mut buf = scratch.borrow_mut();
+                buf.clear();
+                buf.extend_from_slice(plain);
+                crypto::seal_in_place(
                     &crypto::rotated_key(&session, crypto::epoch_of(crypto::now_secs())),
                     crypto::data_nonce(
                         self.shared.wid,
@@ -478,25 +489,44 @@ impl Node {
                         index,
                         wire.compressed,
                     ),
-                    plain,
-                )
-            }
-            None => plain.to_vec(),
-        };
-        let mut packet = Packet::new(
-            Kind::Data,
-            rely,
-            self.shared.wid,
-            wire.peer.wid,
-            wire.msg_id,
-            Body::Data {
-                seg_index: index,
-                seg_count: wire.seg_count,
-                payload: &payload,
-            },
-        );
-        packet.compressed = wire.compressed;
-        self.shared.send_packet(wire.peer.addr, &packet);
+                    &mut buf,
+                );
+                let mut packet = Packet::new(
+                    Kind::Data,
+                    rely,
+                    self.shared.wid,
+                    wire.peer.wid,
+                    wire.msg_id,
+                    Body::Data {
+                        seg_index: index,
+                        seg_count: wire.seg_count,
+                        payload: &buf,
+                    },
+                );
+                packet.compressed = wire.compressed;
+                self.shared.send_packet(wire.peer.addr, &packet);
+            });
+        } else {
+            SEAL_SCRATCH.with(|scratch| {
+                let mut buf = scratch.borrow_mut();
+                buf.clear();
+                buf.extend_from_slice(plain);
+                let mut packet = Packet::new(
+                    Kind::Data,
+                    rely,
+                    self.shared.wid,
+                    wire.peer.wid,
+                    wire.msg_id,
+                    Body::Data {
+                        seg_index: index,
+                        seg_count: wire.seg_count,
+                        payload: &buf,
+                    },
+                );
+                packet.compressed = wire.compressed;
+                self.shared.send_packet(wire.peer.addr, &packet);
+            });
+        }
     }
 
     fn send_reliable(&self, wire: &Wire, probe: Option<Duration>) -> Result<(), NetError> {
@@ -1120,20 +1150,23 @@ impl Shared {
                             ttl: ttl - 1,
                         },
                     );
-                    if let Ok(bytes) = forward.encode_to_vec() {
-                        let targets: Vec<SocketAddr> = self
-                            .table
-                            .lock()
-                            .unwrap()
-                            .list()
-                            .iter()
-                            .map(|peer| peer.addr)
-                            .filter(|addr| *addr != from)
-                            .collect();
-                        for addr in targets {
-                            let _ = self.link_for(addr).send_to(addr, &bytes);
+                    PACKET_SCRATCH.with(|scratch| {
+                        let mut buf = scratch.borrow_mut();
+                        if forward.encode_into_buf(&mut buf).is_ok() {
+                            let targets: Vec<SocketAddr> = self
+                                .table
+                                .lock()
+                                .unwrap()
+                                .list()
+                                .iter()
+                                .map(|peer| peer.addr)
+                                .filter(|addr| *addr != from)
+                                .collect();
+                            for addr in targets {
+                                let _ = self.link_for(addr).send_to(addr, &buf);
+                            }
                         }
-                    }
+                    })
                 }
             }
             if !keyed || admitted {
@@ -1367,12 +1400,14 @@ impl Shared {
     }
 
     fn send_packet(&self, to: SocketAddr, packet: &Packet) {
-        if let Ok(bytes) = packet.encode_to_vec() {
-            self.tx_bytes
-                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-            let link = self.link_for(to);
-            let _ = link.send_to(to, &bytes);
-        }
+        PACKET_SCRATCH.with(|scratch| {
+            let mut buf = scratch.borrow_mut();
+            if packet.encode_into_buf(&mut buf).is_ok() {
+                self.tx_bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
+                let link = self.link_for(to);
+                let _ = link.send_to(to, &buf);
+            }
+        });
     }
 }
 #[cfg(test)]

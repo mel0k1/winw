@@ -221,6 +221,13 @@ impl Packet<'_> {
         Ok(buf)
     }
 
+    pub fn encode_into_buf(&self, out: &mut Vec<u8>) -> Result<usize, PacketError> {
+        out.clear();
+        out.reserve(MAX_DATAGRAM);
+        self.encode(out)?;
+        Ok(out.len())
+    }
+
     pub fn decode(buf: &[u8]) -> Result<Packet<'_>, PacketError> {
         if buf.len() < HEADER_LEN {
             return Err(PacketError::TooShort);
@@ -515,6 +522,29 @@ mod tests {
         let mut bytes = packet.encode_to_vec().unwrap();
         bytes.truncate(HEADER_LEN + 2);
         assert_eq!(Packet::decode(&bytes).unwrap_err(), PacketError::BadBody);
+    }
+
+    #[test]
+    fn encode_into_buf_matches_encode_to_vec() {
+        let (src, dst) = sample_wids();
+        let packet = Packet::new(
+            Kind::Data,
+            true,
+            src,
+            dst,
+            42,
+            Body::Data {
+                seg_index: 1,
+                seg_count: 3,
+                payload: b"zero-copy",
+            },
+        );
+        let mut scratch = Vec::new();
+        let len = packet.encode_into_buf(&mut scratch).expect("encodes");
+        assert_eq!(len, scratch.len());
+        assert_eq!(scratch, packet.encode_to_vec().expect("encodes"));
+        let len2 = packet.encode_into_buf(&mut scratch).expect("reuses");
+        assert_eq!(len2, len);
     }
 
     #[test]

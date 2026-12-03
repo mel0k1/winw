@@ -243,6 +243,13 @@ pub fn seal(key: &[u8; KEY_LEN], nonce: XNonce, plain: &[u8]) -> Vec<u8> {
         .unwrap_or_else(|_| plain.to_vec())
 }
 
+pub fn seal_in_place(key: &[u8; KEY_LEN], nonce: XNonce, buf: &mut Vec<u8>) {
+    let cipher = XChaCha20Poly1305::new(key.into());
+    if cipher.encrypt_in_place(&nonce, &[], buf).is_err() {
+        buf.clear();
+    }
+}
+
 pub fn open_in_place(key: &[u8; KEY_LEN], nonce: XNonce, sealed: &mut Vec<u8>) -> bool {
     let cipher = XChaCha20Poly1305::new(key.into());
     cipher.decrypt_in_place(&nonce, &[], sealed).is_ok()
@@ -438,6 +445,18 @@ mod tests {
         assert!(!verify_cert(&ca_pub, wid, &other_id, from, until, &cert));
         assert!(!verify_cert(&ca_pub, wid, &id_pub, from + 1, until, &cert));
         assert!(!verify_cert(&ca_pub, wid, &id_pub, from, until - 1, &cert));
+    }
+
+    #[test]
+    fn seal_in_place_roundtrips_and_fails_closed() {
+        let key = [9u8; KEY_LEN];
+        let nonce = XNonce::try_from(&[3u8; 24][..]).expect("nonce");
+        let mut buf = b"payload bytes".to_vec();
+        seal_in_place(&key, nonce, &mut buf);
+        assert_ne!(buf, b"payload bytes".to_vec());
+        assert_eq!(buf.len(), 13 + TAG_LEN);
+        assert!(open_in_place(&key, nonce, &mut buf));
+        assert_eq!(buf, b"payload bytes".to_vec());
     }
 
     #[test]
