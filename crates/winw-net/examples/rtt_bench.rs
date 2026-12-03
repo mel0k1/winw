@@ -212,6 +212,20 @@ fn main() {
     println!("keyed rely send allocations: {k_rely} for {datagrams} datagrams");
     let k_push = send_allocations(&ka, &ktarget, Mode::Fast, &payload);
     println!("keyed push send allocations: {k_push} for {datagrams} datagrams");
+
+    let ktarget_a = kb
+        .wait_peer(ka.wid(), Duration::from_secs(5))
+        .expect("reverse keyed peer discovered");
+    std::thread::sleep(Duration::from_millis(300));
+    ALLOCATIONS.store(0, Ordering::Relaxed);
+    MEASURING.store(true, Ordering::Relaxed);
+    kb.send_message(ktarget_a, &payload, Mode::Fast)
+        .expect("keyed push to a");
+    let got = wait_message(&ka, Duration::from_secs(60));
+    assert_eq!(got, payload);
+    MEASURING.store(false, Ordering::Relaxed);
+    let receive_window = ALLOCATIONS.load(Ordering::Relaxed);
+    println!("keyed receive window allocations: {receive_window} for {datagrams} datagrams");
     b.shutdown();
     a.shutdown();
     kb.shutdown();
