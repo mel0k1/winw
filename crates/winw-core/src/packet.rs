@@ -82,6 +82,16 @@ pub enum Body<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PacketPeek {
+    pub kind: Kind,
+    pub rely: bool,
+    pub compressed: bool,
+    pub src: Wid,
+    pub dst: Wid,
+    pub seq: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Packet<'a> {
     pub kind: Kind,
     pub rely: bool,
@@ -226,6 +236,31 @@ impl Packet<'_> {
         out.reserve(MAX_DATAGRAM);
         self.encode(out)?;
         Ok(out.len())
+    }
+
+    pub fn peek(buf: &[u8]) -> Option<PacketPeek> {
+        if buf.len() < HEADER_LEN {
+            return None;
+        }
+        if buf[0] != (MAGIC >> 8) as u8 || buf[1] != (MAGIC & 0xff) as u8 {
+            return None;
+        }
+        if buf[2] != VERSION {
+            return None;
+        }
+        let kind = Kind::from_code(buf[3])?;
+        let mut src_bytes = [0u8; WID_BYTES];
+        src_bytes.copy_from_slice(&buf[6..12]);
+        let mut dst_bytes = [0u8; WID_BYTES];
+        dst_bytes.copy_from_slice(&buf[12..18]);
+        Some(PacketPeek {
+            kind,
+            rely: buf[4] & FLAG_RELY != 0,
+            compressed: buf[4] & FLAG_COMPRESSED != 0,
+            src: Wid::from_bytes(src_bytes),
+            dst: Wid::from_bytes(dst_bytes),
+            seq: u32::from_be_bytes([buf[18], buf[19], buf[20], buf[21]]),
+        })
     }
 
     pub fn decode(buf: &[u8]) -> Result<Packet<'_>, PacketError> {
@@ -522,6 +557,32 @@ mod tests {
         let mut bytes = packet.encode_to_vec().unwrap();
         bytes.truncate(HEADER_LEN + 2);
         assert_eq!(Packet::decode(&bytes).unwrap_err(), PacketError::BadBody);
+    }
+
+    #[test]
+    fn peek_matches_decode_header() {
+        let (src, dst) = sample_wids();
+        let packet = Packet::new(
+            Kind::Data,
+            true,
+            src,
+            dst,
+            77,
+            Body::Data {
+                seg_index: 2,
+                seg_count: 5,
+                payload: b"peeked",
+            },
+        );
+        let bytes = packet.encode_to_vec().expect("encodes");
+        let peeked = Packet::peek(&bytes).expect("peeks");
+        assert_eq!(peeked.kind, Kind::Data);
+        assert!(peeked.rely);
+        assert!(!peeked.compressed);
+        assert_eq!(peeked.src, src);
+        assert_eq!(peeked.dst, dst);
+        assert_eq!(peeked.seq, 77);
+        assert!(Packet::peek(&bytes[..10]).is_none());
     }
 
     #[test]

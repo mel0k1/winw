@@ -64,51 +64,60 @@ pub fn missing_segments(bitmap: &[u8], start: u16, count: u16) -> Vec<u16> {
 
 #[derive(Debug, Default)]
 pub struct Reassembler {
-    slots: Vec<Option<Vec<u8>>>,
+    buf: Vec<u8>,
+    seen: Vec<bool>,
     filled: usize,
+    last_len: usize,
 }
 
 impl Reassembler {
     pub fn new(seg_count: u16) -> Self {
         Reassembler {
-            slots: vec![None; seg_count as usize],
+            buf: Vec::new(),
+            seen: vec![false; seg_count as usize],
             filled: 0,
+            last_len: 0,
         }
     }
 
     pub fn seg_count(&self) -> u16 {
-        self.slots.len() as u16
+        self.seen.len() as u16
     }
 
-    pub fn insert(&mut self, index: u16, payload: Vec<u8>) {
-        let slot = match self.slots.get_mut(index as usize) {
-            Some(slot) => slot,
+    pub fn insert(&mut self, index: u16, payload: &[u8]) {
+        let seen = match self.seen.get_mut(index as usize) {
+            Some(seen) => seen,
             None => return,
         };
-        if slot.is_none() {
+        if payload.len() > SEG_MAX {
+            return;
+        }
+        if !*seen {
+            *seen = true;
             self.filled += 1;
         }
-        *slot = Some(payload);
+        let start = index as usize * SEG_MAX;
+        let end = start + payload.len();
+        if self.buf.len() < end {
+            self.buf.resize(end, 0);
+        }
+        self.buf[start..end].copy_from_slice(payload);
+        if index as usize + 1 == self.seen.len() {
+            self.last_len = payload.len();
+        }
     }
 
     pub fn has(&self, index: u16) -> bool {
-        matches!(self.slots.get(index as usize), Some(Some(_)))
+        self.seen.get(index as usize).copied().unwrap_or(false)
     }
 
-    pub fn complete(&self) -> Option<Vec<u8>> {
-        if self.filled != self.slots.len() {
+    pub fn complete(&mut self) -> Option<Vec<u8>> {
+        if self.filled != self.seen.len() {
             return None;
         }
-        let total: usize = self
-            .slots
-            .iter()
-            .map(|slot| slot.as_ref().map_or(0, Vec::len))
-            .sum();
-        let mut out = Vec::with_capacity(total);
-        for slot in &self.slots {
-            out.extend_from_slice(slot.as_deref().unwrap_or(&[]));
-        }
-        Some(out)
+        let total = self.seen.len().saturating_sub(1) * SEG_MAX + self.last_len;
+        self.buf.truncate(total);
+        Some(std::mem::take(&mut self.buf))
     }
 }
 
@@ -136,22 +145,24 @@ mod tests {
     #[test]
     fn reassembler_accepts_any_order_and_duplicates() {
         let mut re = Reassembler::new(4);
-        re.insert(2, vec![2; 10]);
-        re.insert(2, vec![2; 10]);
-        re.insert(0, vec![0; 10]);
+        re.insert(2, &[2; SEG_MAX]);
+        re.insert(2, &[2; SEG_MAX]);
+        re.insert(0, &[0; SEG_MAX]);
         assert!(re.complete().is_none());
-        re.insert(3, vec![3; 10]);
-        re.insert(1, vec![1; 10]);
-        let data = re.complete().expect("all slots filled");
-        assert_eq!(data.len(), 40);
-        assert_eq!(&data[..10], &[0u8; 10]);
-        assert_eq!(&data[10..20], &[1u8; 10]);
+        re.insert(3, &[3; 10]);
+        re.insert(1, &[1; SEG_MAX]);
+        let data = re.complete().expect("flat buffer complete");
+        assert_eq!(data.len(), 3 * SEG_MAX + 10);
+        assert_eq!(&data[..SEG_MAX], &[0u8; SEG_MAX]);
+        assert_eq!(&data[SEG_MAX..2 * SEG_MAX], &[1u8; SEG_MAX]);
+        assert_eq!(&data[2 * SEG_MAX..3 * SEG_MAX], &[2u8; SEG_MAX]);
+        assert_eq!(&data[3 * SEG_MAX..], &[3u8; 10]);
     }
 
     #[test]
     fn out_of_range_index_is_ignored() {
         let mut re = Reassembler::new(2);
-        re.insert(9, vec![0]);
+        re.insert(9, &[0]);
         assert!(re.complete().is_none());
         assert!(!re.has(9));
     }

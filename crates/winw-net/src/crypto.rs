@@ -1,4 +1,4 @@
-use chacha20poly1305::aead::{Aead, AeadInOut, KeyInit};
+use chacha20poly1305::aead::{Aead, AeadInOut, KeyInit, Tag};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand_core::OsRng;
@@ -253,6 +253,21 @@ pub fn seal_in_place(key: &[u8; KEY_LEN], nonce: XNonce, buf: &mut Vec<u8>) {
 pub fn open_in_place(key: &[u8; KEY_LEN], nonce: XNonce, sealed: &mut Vec<u8>) -> bool {
     let cipher = XChaCha20Poly1305::new(key.into());
     cipher.decrypt_in_place(&nonce, &[], sealed).is_ok()
+}
+
+pub fn open_in_place_detached(
+    key: &[u8; KEY_LEN],
+    nonce: XNonce,
+    buf: &mut [u8],
+    tag: &[u8],
+) -> bool {
+    let Ok(tag) = Tag::<XChaCha20Poly1305>::try_from(tag) else {
+        return false;
+    };
+    let cipher = XChaCha20Poly1305::new(key.into());
+    cipher
+        .decrypt_inout_detached(&nonce, &[], buf.into(), &tag)
+        .is_ok()
 }
 
 pub fn open_rotated(

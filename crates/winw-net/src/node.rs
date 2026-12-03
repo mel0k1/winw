@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,12 +15,14 @@ use crate::link::{Link, UdpLink};
 use crate::table::{NonceCache, PeerInfo, PeerTable};
 use winw_core::chunk::{self, Reassembler};
 use winw_core::packet::{
-    Body, Kind, Packet, ALIAS_MAX, HANDSHAKE_AUTH_LEN, HANDSHAKE_NONCE_LEN, MAX_DATAGRAM,
+    Body, Kind, Packet, PacketPeek, ALIAS_MAX, HANDSHAKE_AUTH_LEN, HANDSHAKE_NONCE_LEN,
+    MAX_DATAGRAM,
 };
 use winw_core::wid::Wid;
 
 pub const HELLO_PERIOD: Duration = Duration::from_secs(3);
 pub const MAX_RELAY_HOPS: u8 = 8;
+pub const PARTIAL_BUDGET: usize = 32 * 1024 * 1024;
 
 type SeenCache = HashMap<(Wid, [u8; HANDSHAKE_NONCE_LEN]), Instant>;
 
@@ -120,6 +122,7 @@ struct Partial {
     last: Instant,
     ack_times: HashMap<u16, Instant>,
     compressed: bool,
+    reserved: usize,
 }
 
 type AckRegistry = HashMap<(Wid, u32, u16), Sender<(u16, Vec<u8>)>>;
@@ -132,6 +135,7 @@ struct Shared {
     table: Arc<Mutex<PeerTable>>,
     handshakes: Arc<Mutex<NonceCache>>,
     partial: Arc<Mutex<HashMap<(Wid, u32), Partial>>>,
+    partial_budget: AtomicUsize,
     delivered: Arc<Mutex<HashMap<(Wid, u32), Instant>>>,
     acks: Arc<Mutex<AckRegistry>>,
     pings: Arc<Mutex<HashMap<u32, Sender<Instant>>>>,
@@ -244,6 +248,7 @@ impl Node {
             table: Arc::new(Mutex::new(PeerTable::default())),
             handshakes: Arc::new(Mutex::new(NonceCache::default())),
             partial: Arc::new(Mutex::new(HashMap::new())),
+            partial_budget: AtomicUsize::new(0),
             delivered: Arc::new(Mutex::new(HashMap::new())),
             acks: Arc::new(Mutex::new(HashMap::new())),
             pings: Arc::new(Mutex::new(HashMap::new())),
@@ -911,7 +916,7 @@ fn reader_loop(shared: Arc<Shared>, link: Arc<dyn Link>) {
         match link.recv_from(&mut buf) {
             Ok((n, from)) => {
                 shared.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                shared.handle_incoming(&buf[..n], from);
+                shared.handle_incoming(&mut buf[..n], from);
             }
             Err(error) if error.kind() == ErrorKind::TimedOut => {}
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
@@ -957,11 +962,21 @@ fn sweeper_loop(shared: Arc<Shared>) {
         for wid in removed {
             let _ = shared.events.send(Event::PeerDown { wid });
         }
-        shared
-            .partial
-            .lock()
-            .unwrap()
-            .retain(|_, partial| partial.last.elapsed() < PARTIAL_TTL);
+        {
+            let mut partials = shared.partial.lock().unwrap();
+            let expired: Vec<(Wid, u32)> = partials
+                .iter()
+                .filter(|(_, partial)| partial.last.elapsed() >= PARTIAL_TTL)
+                .map(|(key, _)| *key)
+                .collect();
+            for key in expired {
+                if let Some(removed) = partials.remove(&key) {
+                    shared
+                        .partial_budget
+                        .fetch_sub(removed.reserved, Ordering::Relaxed);
+                }
+            }
+        }
         shared
             .delivered
             .lock()
@@ -994,40 +1009,67 @@ fn sweeper_loop(shared: Arc<Shared>) {
 }
 
 impl Shared {
-    fn handle_incoming(&self, bytes: &[u8], from: SocketAddr) {
-        let packet = match Packet::decode(bytes) {
-            Ok(packet) => packet,
-            Err(_) => return,
+    fn handle_incoming(&self, bytes: &mut [u8], from: SocketAddr) {
+        let peeked = match Packet::peek(bytes) {
+            Some(peeked) => peeked,
+            None => return,
         };
-        if packet.src == self.wid {
+        if peeked.src == self.wid {
             return;
         }
-        if self.relay && packet.dst != self.wid && packet.dst != Wid::BROADCAST {
-            if self.key.is_some() && !self.table.lock().unwrap().knows(packet.src) {
+        if self.relay && peeked.dst != self.wid && peeked.dst != Wid::BROADCAST {
+            if self.key.is_some() && !self.table.lock().unwrap().knows(peeked.src) {
                 return;
             }
             if let Some(addr) = self
                 .table
                 .lock()
                 .unwrap()
-                .lookup(packet.dst)
+                .lookup(peeked.dst)
                 .map(|peer| peer.addr)
             {
                 if addr != from {
-                    let _ = self.link_for(addr).send_to(addr, bytes);
+                    let _ = self.link_for(addr).send_to(addr, &*bytes);
                 }
             }
             return;
         }
         if self.key.is_some()
-            && packet.kind != Kind::Hello
-            && !self.table.lock().unwrap().knows(packet.src)
+            && peeked.kind != Kind::Hello
+            && !self.table.lock().unwrap().knows(peeked.src)
         {
             return;
         }
+        if peeked.kind == Kind::Data {
+            if peeked.dst != self.wid {
+                return;
+            }
+            let len = bytes.len();
+            if len < winw_core::packet::HEADER_LEN + 5 {
+                return;
+            }
+            if self.key.is_some() && !self.decrypt_data_in_place(bytes, &peeked) {
+                return;
+            }
+            let body = &bytes[winw_core::packet::HEADER_LEN..];
+            let seg_index = u16::from_be_bytes([body[0], body[1]]);
+            let seg_count = u16::from_be_bytes([body[2], body[3]]);
+            let payload_end = if self.key.is_some() {
+                len - winw_core::packet::HEADER_LEN - crypto::TAG_LEN
+            } else {
+                len - winw_core::packet::HEADER_LEN
+            };
+            let payload = &body[4..payload_end];
+            self.handle_data_plain(&peeked, payload, seg_index, seg_count, from);
+            return;
+        }
+        let packet = match Packet::decode(bytes) {
+            Ok(packet) => packet,
+            Err(_) => return,
+        };
         match packet.kind {
             Kind::Hello => self.handle_hello(bytes, &packet, from),
-            Kind::Data => self.handle_data(&packet, from),
+            Kind::Data => {}
             Kind::Ack => self.handle_ack(&packet, from),
             Kind::Ping => {
                 let pong = Packet::new(
@@ -1052,6 +1094,37 @@ impl Shared {
                 }
             }
         }
+    }
+
+    fn decrypt_data_in_place(&self, bytes: &mut [u8], peeked: &PacketPeek) -> bool {
+        let Some(session) = self.sessions.lock().unwrap().get(&peeked.src).copied() else {
+            return false;
+        };
+        let len = bytes.len();
+        if len < winw_core::packet::HEADER_LEN + 4 + crypto::TAG_LEN + 1 {
+            return false;
+        }
+        let seg_index = u16::from_be_bytes([
+            bytes[winw_core::packet::HEADER_LEN],
+            bytes[winw_core::packet::HEADER_LEN + 1],
+        ]);
+        let nonce = crypto::data_nonce(
+            peeked.src,
+            peeked.dst,
+            peeked.seq,
+            seg_index,
+            peeked.compressed,
+        );
+        let head = winw_core::packet::HEADER_LEN + 4;
+        let (body, tag) = bytes[head..].split_at_mut(len - head - crypto::TAG_LEN);
+        let epoch = crypto::epoch_of(crypto::now_secs());
+        for candidate in [epoch, epoch.wrapping_sub(1)] {
+            let key = crypto::rotated_key(&session, candidate);
+            if crypto::open_in_place_detached(&key, nonce, body, tag) {
+                return true;
+            }
+        }
+        false
     }
 
     fn handle_hello(&self, _bytes: &[u8], packet: &Packet<'_>, from: SocketAddr) {
@@ -1183,79 +1256,62 @@ impl Shared {
         }
     }
 
-    fn handle_data(&self, packet: &Packet<'_>, from: SocketAddr) {
-        let Body::Data {
-            seg_index,
-            seg_count,
-            payload,
-        } = &packet.body
-        else {
+    fn handle_data_plain(
+        &self,
+        peeked: &PacketPeek,
+        payload: &[u8],
+        seg_index: u16,
+        seg_count: u16,
+        from: SocketAddr,
+    ) {
+        if seg_count == 0 || seg_count as usize > chunk::MAX_SEGS {
             return;
-        };
-        if *seg_count == 0 || *seg_count as usize > chunk::MAX_SEGS {
+        }
+        if payload.len() > chunk::SEG_MAX {
             return;
         }
         self.table
             .lock()
             .unwrap()
-            .touch(packet.src, from, self.gateways.contains(&from));
-        let plain_limit = match self.key {
-            Some(_) => chunk::SEG_MAX + crypto::TAG_LEN,
-            None => chunk::SEG_MAX,
-        };
-        if payload.len() > plain_limit {
-            return;
-        }
-        let plain = match &self.key {
-            Some(_) => {
-                let Some(session) = self.sessions.lock().unwrap().get(&packet.src).copied() else {
-                    return;
-                };
-                match crypto::open_rotated(
-                    &session,
-                    crypto::data_nonce(
-                        packet.src,
-                        packet.dst,
-                        packet.seq,
-                        *seg_index,
-                        packet.compressed,
-                    ),
-                    payload,
-                    crypto::now_secs(),
-                ) {
-                    Some(plain) => plain,
-                    None => return,
-                }
-            }
-            None => payload.to_vec(),
-        };
-        let block = chunk::block_index(*seg_index);
+            .touch(peeked.src, from, self.gateways.contains(&from));
+        let block = chunk::block_index(seg_index);
         let start = chunk::block_start(block);
-        let count = chunk::block_len(*seg_count, block);
-        let key = (packet.src, packet.seq);
+        let count = chunk::block_len(seg_count, block);
+        let key = (peeked.src, peeked.seq);
         if self.delivered.lock().unwrap().contains_key(&key) {
-            if packet.rely {
+            if peeked.rely {
                 let bitmap = chunk::bitmap(|_| true, start, count);
-                self.send_ack(from, packet.src, packet.seq, block, bitmap);
+                self.send_ack(from, peeked.src, peeked.seq, block, bitmap);
             }
             return;
         }
         let outcome = {
             let mut partials = self.partial.lock().unwrap();
-            let entry = partials.entry(key).or_insert_with(|| Partial {
-                reassembler: Reassembler::new(*seg_count),
-                seg_count: *seg_count,
-                last: Instant::now(),
-                ack_times: HashMap::new(),
-                compressed: packet.compressed,
-            });
-            if entry.seg_count != *seg_count {
+            let entry = match partials.entry(key) {
+                std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    let reserved = seg_count as usize * chunk::SEG_MAX;
+                    if self.partial_budget.load(Ordering::Relaxed) + reserved > PARTIAL_BUDGET {
+                        return;
+                    }
+                    self.partial_budget.fetch_add(reserved, Ordering::Relaxed);
+                    slot.insert(Partial {
+                        reassembler: Reassembler::new(seg_count),
+                        seg_count,
+                        last: Instant::now(),
+                        ack_times: HashMap::new(),
+                        compressed: peeked.compressed,
+                        reserved,
+                    })
+                }
+            };
+            if entry.seg_count != seg_count {
                 None
             } else {
                 entry.last = Instant::now();
-                entry.reassembler.insert(*seg_index, plain);
+                entry.reassembler.insert(seg_index, payload);
                 let done = entry.reassembler.complete();
-                let ack = if packet.rely {
+                let ack = if peeked.rely {
                     let bitmap = chunk::bitmap(|i| entry.reassembler.has(i), start, count);
                     let settled = chunk::missing_segments(&bitmap, start, count).is_empty();
                     let due = entry
@@ -1272,31 +1328,35 @@ impl Shared {
                     None
                 };
                 let compressed = entry.compressed;
-                if done.is_some() {
-                    partials.remove(&key);
-                }
-                Some((done, ack, compressed))
+                let finished = done.is_some();
+                Some((done, ack, compressed, finished))
             }
         };
-        if let Some((done, ack, compressed)) = outcome {
+        if let Some((done, ack, compressed, finished)) = outcome {
             if let Some(bitmap) = ack {
-                self.send_ack(from, packet.src, packet.seq, block, bitmap);
+                self.send_ack(from, peeked.src, peeked.seq, block, bitmap);
             }
-            if let Some(data) = done {
+            if finished {
+                if let Some(removed) = self.partial.lock().unwrap().remove(&key) {
+                    self.partial_budget
+                        .fetch_sub(removed.reserved, Ordering::Relaxed);
+                }
                 self.delivered
                     .lock()
                     .unwrap()
-                    .insert((packet.src, packet.seq), Instant::now());
-                let decoded = if compressed {
-                    decompress_message(&data)
-                } else {
-                    Some(data)
-                };
-                if let Some(data) = decoded {
-                    let _ = self.events.send(Event::Message {
-                        src: packet.src,
-                        data,
-                    });
+                    .insert((peeked.src, peeked.seq), Instant::now());
+                if let Some(data) = done {
+                    let decoded = if compressed {
+                        decompress_message(&data)
+                    } else {
+                        Some(data)
+                    };
+                    if let Some(data) = decoded {
+                        let _ = self.events.send(Event::Message {
+                            src: peeked.src,
+                            data,
+                        });
+                    }
                 }
             }
         }
