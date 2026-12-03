@@ -64,6 +64,8 @@ pub enum Command {
         relay: bool,
         #[arg(long)]
         relay_token: Option<String>,
+        #[arg(long, default_value = "udp")]
+        transport: String,
     },
     Ping {
         to: String,

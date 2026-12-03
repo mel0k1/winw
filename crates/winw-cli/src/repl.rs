@@ -23,6 +23,7 @@ pub struct NodeOptions<'a> {
     pub bind: Vec<std::net::IpAddr>,
     pub relay: bool,
     pub relay_token: Option<&'a str>,
+    pub transport: &'a str,
 }
 
 pub fn run_node(options: NodeOptions<'_>) {
@@ -38,6 +39,7 @@ pub fn run_node(options: NodeOptions<'_>) {
         bind,
         relay,
         relay_token,
+        transport,
     } = options;
     let node_state = load_or_create(&state, alias.as_deref());
     let mut peer_addrs = Vec::new();
@@ -52,6 +54,15 @@ pub fn run_node(options: NodeOptions<'_>) {
         Err(error) => {
             eprintln!("{error}");
             std::process::exit(1);
+        }
+    };
+    let transport = match transport {
+        "tcp" => winw_net::node::Transport::Tcp,
+        other => {
+            if other != "udp" {
+                eprintln!("unknown --transport {other:?}, using udp");
+            }
+            winw_net::node::Transport::Udp
         }
     };
     let mut builder = NodeBuilder {
@@ -69,6 +80,7 @@ pub fn run_node(options: NodeOptions<'_>) {
         bind,
         relay,
         relay_token: parse_relay_token(relay_token),
+        transport,
     };
     let encrypted = builder.key.is_some() || builder.ca.is_some();
     let discovery_enabled = builder.discovery;
@@ -170,6 +182,7 @@ fn clone_builder(builder: &NodeBuilder) -> NodeBuilder {
         bind: builder.bind.clone(),
         relay: builder.relay,
         relay_token: builder.relay_token,
+        transport: builder.transport,
     }
 }
 

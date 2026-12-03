@@ -165,6 +165,13 @@ pub struct Certificate {
     pub until: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Transport {
+    #[default]
+    Udp,
+    Tcp,
+}
+
 pub struct NodeBuilder {
     pub wid: Wid,
     pub alias: String,
@@ -180,11 +187,13 @@ pub struct NodeBuilder {
     pub bind: Vec<IpAddr>,
     pub relay: bool,
     pub relay_token: Option<[u8; crate::crypto::RELAY_TOKEN_LEN]>,
+    pub transport: Transport,
 }
 
 pub struct Node {
     shared: Arc<Shared>,
     events: Receiver<Event>,
+    tcp_handles: Vec<crate::tcp_net::TcpLink>,
 }
 
 impl Node {
@@ -200,13 +209,24 @@ impl Node {
         };
         let mut data_links: Vec<(bool, Arc<dyn Link>)> = Vec::new();
         let mut discovery_links: Vec<Arc<dyn Link>> = Vec::new();
+        let mut tcp_handles: Vec<crate::tcp_net::TcpLink> = Vec::new();
         if let Some(link) = &builder.link {
             let is_v4 = link.local_addr().map(|addr| addr.is_ipv4()).unwrap_or(true);
             data_links.push((is_v4, link.clone()));
         } else {
             for host in &requested {
-                match UdpLink::bind_data(*host, builder.port) {
-                    Ok(link) => data_links.push((host.is_ipv4(), Arc::new(link))),
+                let link = match builder.transport {
+                    Transport::Udp => UdpLink::bind_data(*host, builder.port)
+                        .map(|link| Arc::new(link) as Arc<dyn Link>),
+                    Transport::Tcp => {
+                        crate::tcp_net::TcpLink::bind(*host, builder.port).map(|link| {
+                            tcp_handles.push(link.clone());
+                            Arc::new(link) as Arc<dyn Link>
+                        })
+                    }
+                };
+                match link {
+                    Ok(link) => data_links.push((host.is_ipv4(), link)),
                     Err(error) if explicit => return Err(error),
                     Err(_) => {}
                 }
@@ -219,14 +239,16 @@ impl Node {
         }
         let mut multicast_addrs: Vec<SocketAddr> = Vec::new();
         let mut discovery_families: Vec<bool> = Vec::new();
-        for (is_v4, _) in &data_links {
-            let target = crate::link::multicast_addr(!*is_v4);
-            if !multicast_addrs.contains(&target) {
-                multicast_addrs.push(target);
-                discovery_families.push(*is_v4);
+        if builder.transport == Transport::Udp {
+            for (is_v4, _) in &data_links {
+                let target = crate::link::multicast_addr(!*is_v4);
+                if !multicast_addrs.contains(&target) {
+                    multicast_addrs.push(target);
+                    discovery_families.push(*is_v4);
+                }
             }
         }
-        if builder.discovery {
+        if builder.discovery && builder.transport == Transport::Udp {
             for is_v4 in &discovery_families {
                 if let Ok(link) = UdpLink::bind_discovery(!is_v4) {
                     discovery_links.push(Arc::new(link));
@@ -308,6 +330,7 @@ impl Node {
         Ok(Node {
             shared,
             events: events_rx,
+            tcp_handles,
         })
     }
 
@@ -467,6 +490,9 @@ impl Node {
         }
         for peer in self.peers() {
             self.shared.send_packet(peer.addr, &bye);
+        }
+        for handle in &self.tcp_handles {
+            handle.close();
         }
     }
 

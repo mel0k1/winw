@@ -6,7 +6,7 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 
 use winw_core::chunk;
 use winw_net::crypto;
-use winw_net::node::{Certificate, Mode, NetError, Node, NodeBuilder, HELLO_PERIOD};
+use winw_net::node::{Certificate, Mode, NetError, Node, NodeBuilder, Transport, HELLO_PERIOD};
 use winw_net::table::PeerInfo;
 
 use crate::args::{Command, ModeArg, EPHEMERAL_PORT};
@@ -119,6 +119,7 @@ pub fn run(command: Command) -> Result<(), AppError> {
             bind,
             relay,
             relay_token,
+            transport,
         } => {
             repl::run_node(repl::NodeOptions {
                 alias,
@@ -132,6 +133,7 @@ pub fn run(command: Command) -> Result<(), AppError> {
                 bind: bind.iter().filter_map(|text| text.parse().ok()).collect(),
                 relay,
                 relay_token: relay_token.as_deref(),
+                transport: transport.as_str(),
             });
             Ok(())
         }
@@ -301,6 +303,7 @@ fn spawn_node(
         bind: Vec::new(),
         relay: false,
         relay_token: None,
+        transport: Transport::Udp,
     })
     .map_err(|e| AppError::Io(format!("failed to start node: {e}")))
 }

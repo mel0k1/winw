@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use winw_core::wid::Wid;
 use winw_net::hub::MemoryHub;
 use winw_net::link::Link;
-use winw_net::node::{Event, Mode, Node, NodeBuilder};
+use winw_net::node::{Event, Mode, Node, NodeBuilder, Transport};
 
 static MEASURING: AtomicBool = AtomicBool::new(false);
 static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
@@ -143,6 +143,7 @@ fn start_node(
         bind: Vec::new(),
         relay: false,
         relay_token: None,
+        transport: Transport::Udp,
     })
     .expect("node starts")
 }

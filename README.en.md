@@ -68,6 +68,10 @@ On first start a node gets a WID: a 48-bit number encoded as eight characters of
 
 For humans there are aliases. Discovery runs through the multicast group 239.87.87.87 on port 38787; networks without multicast fall back to the `--peer` address of a known node.
 
+## transport
+
+By default the node speaks UDP - one datagram per address-family socket. The `--transport tcp` flag moves the whole exchange onto TCP: a frame carries a two-byte big-endian length prefix (never above 1200 bytes, like a datagram), and a longer frame is a protocol violation that kills the connection. The connection to a peer lives in a pool and reconnects when it dies, and replies go out over an inbound connection even when the peer connected in itself: the sender's address for the table comes from its connection, so hello, forwarding and relays work with no wire changes. Node shutdown is synchronous: shutdown(Both) on every connection wakes its readers and frees the descriptors, the listener is dropped, and the accept thread is joined - the port can be rebound immediately. The receive queue holds up to 1024 frames and drops new ones when full: RELY patches the hole with retransmission, FAST tolerates the loss like UDP. An honest caveat: a single write into a dead connection can pass into the kernel without an error - TCP does not report a peer's death until it shows; repeated hellos and RELY retransmission cover that lost frame. Multicast discovery stays with UDP - TCP nodes get their peers through `--peer`. TCP here is about reachability (NAT, proxies, networks that cut UDP), not speed: a frame costs one write and two reads instead of a sendto/recvfrom pair.
+
 ## two modes
 
 | | FAST | RELY |

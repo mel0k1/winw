@@ -9,7 +9,7 @@ use winw_core::packet::{Body, Kind, Packet};
 use winw_core::wid::Wid;
 use winw_net::hub::{MemoryHub, MemoryLink};
 use winw_net::link::Link;
-use winw_net::node::{Event, Mode, Node, NodeBuilder};
+use winw_net::node::{Event, Mode, Node, NodeBuilder, Transport};
 use winw_net::table::PeerInfo;
 
 type WireCapture = Arc<Mutex<Vec<(SocketAddr, Vec<u8>)>>>;
@@ -134,6 +134,7 @@ fn build(
         bind: Vec::new(),
         relay: false,
         relay_token: None,
+        transport: Transport::Udp,
     })
     .expect("node starts")
 }
@@ -183,6 +184,7 @@ fn relay_on_two_hubs(relay: bool) -> (Node, Node, Node) {
         bind: Vec::new(),
         relay,
         relay_token: None,
+        transport: Transport::Udp,
     })
     .expect("node starts");
     let relay_addr = r.data_addr().expect("memory addr");
@@ -414,6 +416,7 @@ fn stolen_passphrase_cannot_decrypt_captured_traffic() {
         bind: Vec::new(),
         relay: false,
         relay_token: None,
+        transport: Transport::Udp,
     })
     .expect("node starts");
     let addr = a.data_addr().expect("memory addr");
@@ -481,6 +484,7 @@ fn compressible_message_travels_shrunk() {
         bind: Vec::new(),
         relay: false,
         relay_token: None,
+        transport: Transport::Udp,
     })
     .expect("node starts");
     let addr = a.data_addr().expect("memory addr");
@@ -536,6 +540,7 @@ fn direct_path_beats_relay() {
         bind: Vec::new(),
         relay: true,
         relay_token: None,
+        transport: Transport::Udp,
     })
     .expect("node starts");
     let relay_addr = r.data_addr().expect("memory addr");
@@ -560,6 +565,7 @@ fn direct_path_beats_relay() {
         bind: Vec::new(),
         relay: false,
         relay_token: None,
+        transport: Transport::Udp,
     })
     .expect("node starts");
     let b = build(&hub, 21043, "beta", Some(relay_addr), Some("kotiki 2012"));
@@ -616,6 +622,7 @@ fn rely_fails_over_between_relays() {
         bind: Vec::new(),
         relay: true,
         relay_token: None,
+        transport: Transport::Udp,
     })
     .expect("node starts");
     let r2 = Node::start(NodeBuilder {
@@ -637,6 +644,7 @@ fn rely_fails_over_between_relays() {
         bind: Vec::new(),
         relay: true,
         relay_token: None,
+        transport: Transport::Udp,
     })
     .expect("node starts");
     let boot1 = r1.data_addr().expect("relay one addr");
@@ -658,6 +666,7 @@ fn rely_fails_over_between_relays() {
         bind: Vec::new(),
         relay: false,
         relay_token: None,
+        transport: Transport::Udp,
     })
     .expect("node starts");
     let b = Node::start(NodeBuilder {
@@ -675,6 +684,7 @@ fn rely_fails_over_between_relays() {
         bind: Vec::new(),
         relay: false,
         relay_token: None,
+        transport: Transport::Udp,
     })
     .expect("node starts");
     wait_peer(&a, &r1, Duration::from_secs(5));
@@ -741,6 +751,7 @@ fn pki_node(
         bind: Vec::new(),
         relay: false,
         relay_token: None,
+        transport: Transport::Udp,
     })
     .expect("node starts")
 }
@@ -763,6 +774,7 @@ fn relay_chain_delivers_across_two_relays() {
         bind: Vec::new(),
         relay: true,
         relay_token: None,
+        transport: Transport::Udp,
     })
     .expect("relay1 starts");
     let relay2 = Node::start(NodeBuilder {
@@ -780,6 +792,7 @@ fn relay_chain_delivers_across_two_relays() {
         bind: Vec::new(),
         relay: true,
         relay_token: None,
+        transport: Transport::Udp,
     })
     .expect("relay2 starts");
     let r1_addr = "127.0.0.1:21071".parse().expect("r1 addr");
@@ -799,6 +812,7 @@ fn relay_chain_delivers_across_two_relays() {
         bind: Vec::new(),
         relay: false,
         relay_token: None,
+        transport: Transport::Udp,
     })
     .expect("a starts");
     let b = Node::start(NodeBuilder {
@@ -816,6 +830,7 @@ fn relay_chain_delivers_across_two_relays() {
         bind: Vec::new(),
         relay: false,
         relay_token: None,
+        transport: Transport::Udp,
     })
     .expect("b starts");
     let target = a
@@ -850,6 +865,7 @@ fn relay_token_rejects_non_holders() {
         bind: Vec::new(),
         relay: true,
         relay_token: Some(token),
+        transport: Transport::Udp,
     })
     .expect("guarded relay starts");
     let stranger = Node::start(NodeBuilder {
@@ -867,6 +883,7 @@ fn relay_token_rejects_non_holders() {
         bind: Vec::new(),
         relay: false,
         relay_token: None,
+        transport: Transport::Udp,
     })
     .expect("stranger starts");
     std::thread::sleep(Duration::from_millis(1600));
@@ -903,6 +920,7 @@ fn relay_token_holders_cross_the_relay() {
         bind: Vec::new(),
         relay: true,
         relay_token: Some(token),
+        transport: Transport::Udp,
     })
     .expect("guarded relay starts");
     let mut clients = Vec::new();
@@ -923,6 +941,7 @@ fn relay_token_holders_cross_the_relay() {
                 bind: Vec::new(),
                 relay: false,
                 relay_token: Some(token),
+                transport: Transport::Udp,
             })
             .expect("holder starts"),
         );
@@ -971,6 +990,7 @@ fn relay_cycle_flood_terminates() {
             bind: Vec::new(),
             relay: true,
             relay_token: None,
+            transport: Transport::Udp,
         })
         .expect("ring relay starts");
         nodes.push(node);
