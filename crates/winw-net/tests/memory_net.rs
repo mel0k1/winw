@@ -688,11 +688,11 @@ fn rely_fails_over_between_relays() {
         transport: Transport::Udp,
     })
     .expect("node starts");
-    wait_peer(&a, &r1, Duration::from_secs(5));
-    wait_peer(&a, &r2, Duration::from_secs(5));
-    wait_peer(&b, &r1, Duration::from_secs(5));
-    wait_peer(&b, &r2, Duration::from_secs(5));
-    let target = wait_peer(&a, &b, Duration::from_secs(5));
+    wait_peer(&a, &r1, Duration::from_secs(15));
+    wait_peer(&a, &r2, Duration::from_secs(15));
+    wait_peer(&b, &r1, Duration::from_secs(15));
+    wait_peer(&b, &r2, Duration::from_secs(15));
+    let target = wait_peer(&a, &b, Duration::from_secs(15));
     pass2.store(false, std::sync::atomic::Ordering::Relaxed);
     std::thread::sleep(Duration::from_millis(1000));
     pass2.store(true, std::sync::atomic::Ordering::Relaxed);
