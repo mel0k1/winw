@@ -32,7 +32,7 @@ fn two_real_nodes_over_udp() {
         ca: None,
         identity: None,
         cert: None,
-        bind: None,
+        bind: Vec::new(),
         relay: false,
     })
     .expect("node a");
@@ -49,7 +49,7 @@ fn two_real_nodes_over_udp() {
         ca: None,
         identity: None,
         cert: None,
-        bind: None,
+        bind: Vec::new(),
         relay: false,
     })
     .expect("node b");
@@ -85,7 +85,7 @@ fn ipv6_loopback_peers_exchange_messages() {
         ca: None,
         identity: None,
         cert: None,
-        bind: Some(bind6),
+        bind: vec![bind6],
         relay: false,
     })
     .expect("v6 node a");
@@ -103,7 +103,7 @@ fn ipv6_loopback_peers_exchange_messages() {
         ca: None,
         identity: None,
         cert: None,
-        bind: Some(bind6),
+        bind: vec![bind6],
         relay: false,
     })
     .expect("v6 node b");
@@ -120,12 +120,12 @@ fn ipv6_loopback_peers_exchange_messages() {
 }
 
 #[test]
-fn family_mismatch_is_rejected() {
-    let result = Node::start(NodeBuilder {
+fn dual_stack_relay_bridges_families() {
+    let relay = Node::start(NodeBuilder {
         wid: Wid::random(),
-        alias: "mismatch".into(),
-        port: 27813,
-        peer: vec!["[::1]:27814".parse().expect("v6 peer")],
+        alias: "dual-relay".into(),
+        port: 27821,
+        peer: Vec::new(),
         discovery: false,
         hello_period: Duration::from_millis(200),
         link: None,
@@ -133,12 +133,81 @@ fn family_mismatch_is_rejected() {
         ca: None,
         identity: None,
         cert: None,
-        bind: Some("0.0.0.0".parse().expect("v4 addr")),
+        bind: Vec::new(),
+        relay: true,
+    })
+    .expect("dual-stack relay starts");
+    let addrs = relay.data_addrs();
+    let v4 = addrs.iter().find(|addr| addr.is_ipv4()).expect("v4 addr");
+    let v6 = addrs.iter().find(|addr| addr.is_ipv6()).expect("v6 addr");
+    let v4_only = Node::start(NodeBuilder {
+        wid: Wid::random(),
+        alias: "v4-side".into(),
+        port: 27822,
+        peer: vec![*v4],
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: None,
+        key: None,
+        ca: None,
+        identity: None,
+        cert: None,
+        bind: vec!["0.0.0.0".parse().expect("v4 bind")],
         relay: false,
-    });
-    let error = match result {
-        Err(error) => error,
-        Ok(_) => panic!("family mismatch must fail"),
-    };
-    assert!(error.to_string().contains("bind address family"));
+    })
+    .expect("v4-only node starts");
+    let v6_only = Node::start(NodeBuilder {
+        wid: Wid::random(),
+        alias: "v6-side".into(),
+        port: 27823,
+        peer: vec![*v6],
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: None,
+        key: None,
+        ca: None,
+        identity: None,
+        cert: None,
+        bind: vec!["::1".parse().expect("v6 bind")],
+        relay: false,
+    })
+    .expect("v6-only node starts");
+    let target = v4_only
+        .wait_peer(v6_only.wid(), Duration::from_secs(5))
+        .expect("v6 side discovered across families");
+    v4_only
+        .send_message(target, b"across families", Mode::Rely)
+        .expect("rely across families");
+    let (src, data) = wait_message(&v6_only, Duration::from_secs(10));
+    assert_eq!(src, v4_only.wid());
+    assert_eq!(data, b"across families".to_vec());
+    v4_only.shutdown();
+    v6_only.shutdown();
+    relay.shutdown();
+}
+
+#[test]
+fn mixed_family_peers_are_accepted() {
+    let node = Node::start(NodeBuilder {
+        wid: Wid::random(),
+        alias: "dual".into(),
+        port: 27813,
+        peer: vec![
+            "127.0.0.1:27814".parse().expect("v4 peer"),
+            "[::1]:27814".parse().expect("v6 peer"),
+        ],
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: None,
+        key: None,
+        ca: None,
+        identity: None,
+        cert: None,
+        bind: Vec::new(),
+        relay: false,
+    })
+    .expect("dual-stack node starts with mixed peers");
+    let addrs = node.data_addrs();
+    node.shutdown();
+    assert!(!addrs.is_empty());
 }

@@ -29,7 +29,19 @@ pub struct UdpLink {
 
 impl UdpLink {
     pub fn bind_data(host: IpAddr, port: u16) -> io::Result<Self> {
-        let socket = UdpSocket::bind(SocketAddr::new(host, port))?;
+        let domain = if host.is_ipv6() {
+            Domain::IPV6
+        } else {
+            Domain::IPV4
+        };
+        let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+        socket.set_reuse_address(true)?;
+        if host.is_ipv6() {
+            socket.set_only_v6(true)?;
+        }
+        socket.bind(&SocketAddr::new(host, port).into())?;
+        socket.set_nonblocking(false)?;
+        let socket = UdpSocket::from(socket);
         if host.is_ipv6() {
             socket.set_multicast_loop_v6(true).ok();
         } else {

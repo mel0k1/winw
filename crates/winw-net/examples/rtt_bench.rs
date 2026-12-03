@@ -94,7 +94,7 @@ fn start_node(hub: &Arc<MemoryHub>, port: u16, alias: &str, peer: Option<SocketA
         ca: None,
         identity: None,
         cert: None,
-        bind: None,
+        bind: Vec::new(),
         relay: false,
     })
     .expect("node starts")

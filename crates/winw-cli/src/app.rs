@@ -128,7 +128,7 @@ pub fn run(command: Command) -> Result<(), AppError> {
                 discovery: !no_discovery,
                 key: key.as_deref(),
                 ca: ca.as_deref(),
-                bind: bind.as_deref().and_then(|text| text.parse().ok()),
+                bind: bind.iter().filter_map(|text| text.parse().ok()).collect(),
                 relay,
             });
             Ok(())
@@ -296,7 +296,7 @@ fn spawn_node(
         ca: pki.ca,
         identity: pki.identity,
         cert: pki.cert,
-        bind: None,
+        bind: Vec::new(),
         relay: false,
     })
     .map_err(|e| AppError::Io(format!("failed to start node: {e}")))

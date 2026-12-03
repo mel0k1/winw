@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -115,7 +115,7 @@ type AckRegistry = HashMap<(Wid, u32, u16), Sender<(u16, Vec<u8>)>>;
 struct Shared {
     wid: Wid,
     alias: String,
-    data_link: Arc<dyn Link>,
+    data_links: Vec<(bool, Arc<dyn Link>)>,
     table: Arc<Mutex<PeerTable>>,
     handshakes: Arc<Mutex<NonceCache>>,
     partial: Arc<Mutex<HashMap<(Wid, u32), Partial>>>,
@@ -131,7 +131,7 @@ struct Shared {
     eph_sec: [u8; KEY_LEN],
     eph_pub: [u8; KEY_LEN],
     gateways: Vec<SocketAddr>,
-    multicast: SocketAddr,
+    multicast_addrs: Vec<SocketAddr>,
     relay: bool,
     events: Sender<Event>,
     running: Arc<AtomicBool>,
@@ -159,7 +159,7 @@ pub struct NodeBuilder {
     pub ca: Option<VerifyingKey>,
     pub identity: Option<SigningKey>,
     pub cert: Option<Certificate>,
-    pub bind: Option<IpAddr>,
+    pub bind: Vec<IpAddr>,
     pub relay: bool,
 }
 
@@ -170,33 +170,51 @@ pub struct Node {
 
 impl Node {
     pub fn start(builder: NodeBuilder) -> Result<Node, std::io::Error> {
-        let host = builder.bind.unwrap_or_else(|| {
-            builder
-                .peer
-                .first()
-                .map(|addr| addr.ip())
-                .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-        });
-        if let Some(mismatch) = builder
-            .peer
-            .iter()
-            .find(|addr| addr.is_ipv4() != host.is_ipv4())
-        {
-            return Err(std::io::Error::other(format!(
-                "bootstrap peer {mismatch} does not match the bind address family {host}; \
-                 pass --bind or use peers of one family"
-            )));
-        }
-        let data_link: Arc<dyn Link> = match builder.link {
-            Some(link) => link,
-            None => Arc::new(UdpLink::bind_data(host, builder.port)?),
-        };
-        let multicast = crate::link::multicast_addr(host.is_ipv6());
-        let discovery_link: Option<Arc<dyn Link>> = if builder.discovery {
-            Some(Arc::new(UdpLink::bind_discovery(host.is_ipv6())?))
+        let explicit = !builder.bind.is_empty();
+        let requested: Vec<IpAddr> = if explicit {
+            builder.bind.clone()
         } else {
-            None
+            vec![
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            ]
         };
+        let mut data_links: Vec<(bool, Arc<dyn Link>)> = Vec::new();
+        let mut discovery_links: Vec<Arc<dyn Link>> = Vec::new();
+        if let Some(link) = &builder.link {
+            let is_v4 = link.local_addr().map(|addr| addr.is_ipv4()).unwrap_or(true);
+            data_links.push((is_v4, link.clone()));
+        } else {
+            for host in &requested {
+                match UdpLink::bind_data(*host, builder.port) {
+                    Ok(link) => data_links.push((host.is_ipv4(), Arc::new(link))),
+                    Err(error) if explicit => return Err(error),
+                    Err(_) => {}
+                }
+            }
+            if data_links.is_empty() {
+                return Err(std::io::Error::other(
+                    "no usable bind address of the requested families",
+                ));
+            }
+        }
+        let mut multicast_addrs: Vec<SocketAddr> = Vec::new();
+        let mut discovery_families: Vec<bool> = Vec::new();
+        for (is_v4, _) in &data_links {
+            let target = crate::link::multicast_addr(!*is_v4);
+            if !multicast_addrs.contains(&target) {
+                multicast_addrs.push(target);
+                discovery_families.push(*is_v4);
+            }
+        }
+        if builder.discovery {
+            for is_v4 in &discovery_families {
+                if let Ok(link) = UdpLink::bind_discovery(!is_v4) {
+                    discovery_links.push(Arc::new(link));
+                }
+            }
+        }
+
         let (events_tx, events_rx) = channel::<Event>();
         let boot = Wid::random().as_bytes();
         let (eph_sec, eph_pub) = crypto::eph_keypair();
@@ -208,7 +226,7 @@ impl Node {
         let shared = Arc::new(Shared {
             wid: builder.wid,
             alias: builder.alias.chars().take(ALIAS_MAX).collect(),
-            data_link,
+            data_links,
             table: Arc::new(Mutex::new(PeerTable::default())),
             handshakes: Arc::new(Mutex::new(NonceCache::default())),
             partial: Arc::new(Mutex::new(HashMap::new())),
@@ -224,7 +242,7 @@ impl Node {
             eph_sec,
             eph_pub,
             gateways: builder.peer.clone(),
-            multicast,
+            multicast_addrs,
             relay: builder.relay,
             events: events_tx,
             running: Arc::new(AtomicBool::new(true)),
@@ -232,15 +250,15 @@ impl Node {
             tx_bytes: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
         });
-        if let Some(discovery) = discovery_link {
+        for discovery in discovery_links {
             let s = shared.clone();
             std::thread::Builder::new()
                 .name("winw-discovery".into())
                 .spawn(move || reader_loop(s, discovery))?;
         }
-        {
+        for (_, data) in &shared.data_links {
             let s = shared.clone();
-            let data = shared.data_link.clone();
+            let data = data.clone();
             std::thread::Builder::new()
                 .name("winw-reader".into())
                 .spawn(move || reader_loop(s, data))?;
@@ -259,7 +277,9 @@ impl Node {
                 .name("winw-sweeper".into())
                 .spawn(move || sweeper_loop(s))?;
         }
-        shared.send_hello(shared.multicast);
+        for multicast in shared.multicast_addrs.clone() {
+            shared.send_hello(multicast);
+        }
         for peer in &shared.gateways {
             shared.send_hello(*peer);
         }
@@ -282,7 +302,15 @@ impl Node {
     }
 
     pub fn data_addr(&self) -> Option<SocketAddr> {
-        self.shared.data_link.local_addr().ok()
+        self.data_addrs().into_iter().next()
+    }
+
+    pub fn data_addrs(&self) -> Vec<SocketAddr> {
+        self.shared
+            .data_links
+            .iter()
+            .filter_map(|(_, link)| link.local_addr().ok())
+            .collect()
     }
 
     pub fn peers(&self) -> Vec<PeerInfo> {
@@ -412,7 +440,9 @@ impl Node {
             0,
             Body::Bye,
         );
-        self.shared.send_packet(self.shared.multicast, &bye);
+        for multicast in self.shared.multicast_addrs.clone() {
+            self.shared.send_packet(multicast, &bye);
+        }
         for peer in self.peers() {
             self.shared.send_packet(peer.addr, &bye);
         }
@@ -857,7 +887,9 @@ fn reader_loop(shared: Arc<Shared>, link: Arc<dyn Link>) {
 
 fn hello_loop(shared: Arc<Shared>, peers: Vec<SocketAddr>, period: Duration) {
     while shared.running.load(Ordering::Relaxed) {
-        shared.send_hello(shared.multicast);
+        for multicast in shared.multicast_addrs.clone() {
+            shared.send_hello(multicast);
+        }
         let targets: Vec<SocketAddr> = shared
             .table
             .lock()
@@ -940,7 +972,7 @@ impl Shared {
                 .map(|peer| peer.addr)
             {
                 if addr != from {
-                    let _ = self.data_link.send_to(addr, bytes);
+                    let _ = self.link_for(addr).send_to(addr, bytes);
                 }
             }
             return;
@@ -1058,7 +1090,7 @@ impl Shared {
                     .filter(|addr| *addr != from)
                     .collect();
                 for addr in targets {
-                    let _ = self.data_link.send_to(addr, bytes);
+                    let _ = self.link_for(addr).send_to(addr, bytes);
                 }
             }
             if !keyed || admitted {
@@ -1281,11 +1313,20 @@ impl Shared {
         self.send_packet(to, &hello);
     }
 
+    fn link_for(&self, addr: SocketAddr) -> &Arc<dyn Link> {
+        self.data_links
+            .iter()
+            .find(|(is_v4, _)| *is_v4 == addr.is_ipv4())
+            .map(|(_, link)| link)
+            .unwrap_or(&self.data_links[0].1)
+    }
+
     fn send_packet(&self, to: SocketAddr, packet: &Packet) {
         if let Ok(bytes) = packet.encode_to_vec() {
             self.tx_bytes
                 .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-            let _ = self.data_link.send_to(to, &bytes);
+            let link = self.link_for(to);
+            let _ = link.send_to(to, &bytes);
         }
     }
 }

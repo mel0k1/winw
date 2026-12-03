@@ -20,7 +20,7 @@ pub struct NodeOptions<'a> {
     pub discovery: bool,
     pub key: Option<&'a str>,
     pub ca: Option<&'a str>,
-    pub bind: Option<std::net::IpAddr>,
+    pub bind: Vec<std::net::IpAddr>,
     pub relay: bool,
 }
 
@@ -45,7 +45,6 @@ pub fn run_node(options: NodeOptions<'_>) {
             Err(_) => eprintln!("ignoring bad --peer value {text:?}, expected ip:port"),
         }
     }
-    let bind_addr = bind;
     let pki = match crate::app::pki_parts(ca, &node_state) {
         Ok(pki) => pki,
         Err(error) => {
@@ -65,7 +64,7 @@ pub fn run_node(options: NodeOptions<'_>) {
         ca: pki.ca,
         identity: pki.identity,
         cert: pki.cert,
-        bind: bind_addr,
+        bind,
         relay,
     };
     let encrypted = builder.key.is_some() || builder.ca.is_some();
@@ -94,7 +93,7 @@ pub fn run_node(options: NodeOptions<'_>) {
     println!("WINW node ready");
     println!("  alias: {}", node.alias());
     println!("  wid:   {}", node.wid());
-    if let Some(addr) = node.data_addr() {
+    for addr in node.data_addrs() {
         println!("  data:  {addr}");
     }
     println!(
@@ -165,7 +164,7 @@ fn clone_builder(builder: &NodeBuilder) -> NodeBuilder {
         ca: builder.ca,
         identity: builder.identity.clone(),
         cert: builder.cert,
-        bind: builder.bind,
+        bind: builder.bind.clone(),
         relay: builder.relay,
     }
 }
