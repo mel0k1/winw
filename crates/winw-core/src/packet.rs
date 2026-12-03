@@ -3,7 +3,7 @@ use std::fmt;
 use crate::wid::{Wid, WID_BYTES};
 
 pub const MAGIC: u16 = 0x574e;
-pub const VERSION: u8 = 6;
+pub const VERSION: u8 = 7;
 pub const FLAG_RELY: u8 = 0x01;
 pub const FLAG_COMPRESSED: u8 = 0x02;
 pub const HEADER_LEN: usize = 22;
@@ -74,6 +74,7 @@ pub enum Body<'a> {
         sig: [u8; HANDSHAKE_SIG_LEN],
         cert_from: u64,
         cert_until: u64,
+        ttl: u8,
     },
     Ping,
     Pong,
@@ -188,6 +189,7 @@ impl Packet<'_> {
                 sig,
                 cert_from,
                 cert_until,
+                ttl,
             } => {
                 let bytes = alias.as_bytes();
                 if bytes.len() > ALIAS_MAX {
@@ -203,6 +205,7 @@ impl Packet<'_> {
                 out.extend_from_slice(sig);
                 out.extend_from_slice(&cert_from.to_be_bytes());
                 out.extend_from_slice(&cert_until.to_be_bytes());
+                out.push(*ttl);
             }
             Body::Ping | Body::Pong | Body::Bye => {}
         }
@@ -271,7 +274,7 @@ impl Packet<'_> {
                     + HANDSHAKE_ID_LEN
                     + HANDSHAKE_CERT_LEN
                     + HANDSHAKE_SIG_LEN
-                    + 16;
+                    + 17;
                 if alias_len > ALIAS_MAX || rest.len() < body_len {
                     return Err(PacketError::BadBody);
                 }
@@ -310,7 +313,7 @@ impl Packet<'_> {
                             + HANDSHAKE_ID_LEN
                             + HANDSHAKE_CERT_LEN],
                 );
-                let sig_end = body_len - 16;
+                let sig_end = body_len - 17;
                 let mut sig = [0u8; HANDSHAKE_SIG_LEN];
                 sig.copy_from_slice(&rest[sig_end - HANDSHAKE_SIG_LEN..sig_end]);
                 let cert_from = u64::from_be_bytes([
@@ -344,6 +347,7 @@ impl Packet<'_> {
                     sig,
                     cert_from,
                     cert_until,
+                    ttl: rest[sig_end + 16],
                 }
             }
             Kind::Ping => Body::Ping,
@@ -421,6 +425,7 @@ mod tests {
                     sig: [17; HANDSHAKE_SIG_LEN],
                     cert_from: 100,
                     cert_until: 200,
+                    ttl: 8,
                 },
             ),
             (Kind::Bye, Body::Bye),
@@ -485,6 +490,7 @@ mod tests {
                 sig: [0; HANDSHAKE_SIG_LEN],
                 cert_from: 0,
                 cert_until: 0,
+                ttl: 0,
             },
         );
         assert_eq!(packet.encode_to_vec().unwrap_err(), PacketError::BadAlias);
@@ -530,6 +536,7 @@ mod tests {
                 sig: [0; HANDSHAKE_SIG_LEN],
                 cert_from: 0,
                 cert_until: 0,
+                ttl: 0,
             },
         );
         let bytes = packet.encode_to_vec().unwrap();

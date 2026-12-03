@@ -2,6 +2,7 @@ use crate::link::{Link, MULTICAST_GROUP};
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,6 +17,7 @@ pub struct MemoryHub {
     members: Mutex<Vec<Member>>,
     loss_percent: u8,
     rng: Mutex<u64>,
+    delivered: AtomicU64,
 }
 
 impl MemoryHub {
@@ -24,6 +26,7 @@ impl MemoryHub {
             members: Mutex::new(Vec::new()),
             loss_percent,
             rng: Mutex::new(0x9e37_79b9_7f4a_7c15),
+            delivered: AtomicU64::new(0),
         })
     }
 
@@ -39,6 +42,10 @@ impl MemoryHub {
             addr,
             queue,
         }
+    }
+
+    pub fn deliveries(&self) -> u64 {
+        self.delivered.load(Ordering::Relaxed)
     }
 
     fn deliver(&self, from: SocketAddr, to: SocketAddr, data: &[u8]) {
@@ -62,6 +69,7 @@ impl MemoryHub {
                     .lock()
                     .unwrap()
                     .push_back((from, data.to_vec()));
+                self.delivered.fetch_add(1, Ordering::Relaxed);
             }
             return;
         }
@@ -73,6 +81,7 @@ impl MemoryHub {
                     .lock()
                     .unwrap()
                     .push_back((from, data.to_vec()));
+                self.delivered.fetch_add(1, Ordering::Relaxed);
                 return;
             }
         }

@@ -14,10 +14,15 @@ use crate::crypto::{self, KEY_LEN};
 use crate::link::{Link, UdpLink};
 use crate::table::{NonceCache, PeerInfo, PeerTable};
 use winw_core::chunk::{self, Reassembler};
-use winw_core::packet::{Body, Kind, Packet, ALIAS_MAX, HANDSHAKE_AUTH_LEN, MAX_DATAGRAM};
+use winw_core::packet::{
+    Body, Kind, Packet, ALIAS_MAX, HANDSHAKE_AUTH_LEN, HANDSHAKE_NONCE_LEN, MAX_DATAGRAM,
+};
 use winw_core::wid::Wid;
 
 pub const HELLO_PERIOD: Duration = Duration::from_secs(3);
+pub const MAX_RELAY_HOPS: u8 = 8;
+
+type SeenCache = HashMap<(Wid, [u8; HANDSHAKE_NONCE_LEN]), Instant>;
 pub const SWEEP_PERIOD: Duration = Duration::from_secs(2);
 pub const PARTIAL_TTL: Duration = Duration::from_secs(30);
 pub const RTO_INITIAL: Duration = Duration::from_millis(150);
@@ -116,6 +121,7 @@ struct Shared {
     wid: Wid,
     alias: String,
     data_links: Vec<(bool, Arc<dyn Link>)>,
+    hello_seen: Arc<Mutex<SeenCache>>,
     table: Arc<Mutex<PeerTable>>,
     handshakes: Arc<Mutex<NonceCache>>,
     partial: Arc<Mutex<HashMap<(Wid, u32), Partial>>>,
@@ -227,6 +233,7 @@ impl Node {
             wid: builder.wid,
             alias: builder.alias.chars().take(ALIAS_MAX).collect(),
             data_links,
+            hello_seen: Arc::new(Mutex::new(HashMap::new())),
             table: Arc::new(Mutex::new(PeerTable::default())),
             handshakes: Arc::new(Mutex::new(NonceCache::default())),
             partial: Arc::new(Mutex::new(HashMap::new())),
@@ -930,6 +937,11 @@ fn sweeper_loop(shared: Arc<Shared>) {
             .lock()
             .unwrap()
             .retain(|_, at| at.elapsed() < PARTIAL_TTL);
+        shared
+            .hello_seen
+            .lock()
+            .unwrap()
+            .retain(|_, at| at.elapsed() < PARTIAL_TTL);
         let known: Vec<Wid> = shared
             .table
             .lock()
@@ -1012,7 +1024,7 @@ impl Shared {
         }
     }
 
-    fn handle_hello(&self, bytes: &[u8], packet: &Packet<'_>, from: SocketAddr) {
+    fn handle_hello(&self, _bytes: &[u8], packet: &Packet<'_>, from: SocketAddr) {
         let Body::Hello {
             alias,
             nonce,
@@ -1023,10 +1035,12 @@ impl Shared {
             sig,
             cert_from,
             cert_until,
+            ttl,
         } = &packet.body
         else {
             return;
         };
+        let raw_alias: &str = alias;
         if let Some(ca) = &self.ca {
             let Ok(id) = VerifyingKey::from_bytes(id_pub) else {
                 return;
@@ -1080,17 +1094,46 @@ impl Shared {
         }
         if packet.dst == Wid::BROADCAST {
             if self.relay {
-                let targets: Vec<SocketAddr> = self
-                    .table
+                let fresh = self
+                    .hello_seen
                     .lock()
                     .unwrap()
-                    .list()
-                    .iter()
-                    .map(|peer| peer.addr)
-                    .filter(|addr| *addr != from)
-                    .collect();
-                for addr in targets {
-                    let _ = self.link_for(addr).send_to(addr, bytes);
+                    .insert((packet.src, *nonce), Instant::now())
+                    .is_none();
+                if fresh && *ttl > 1 {
+                    let forward = Packet::new(
+                        Kind::Hello,
+                        false,
+                        packet.src,
+                        packet.dst,
+                        0,
+                        Body::Hello {
+                            alias: raw_alias,
+                            nonce: *nonce,
+                            auth: *auth,
+                            eph: *eph,
+                            id_pub: *id_pub,
+                            cert: *cert,
+                            sig: *sig,
+                            cert_from: *cert_from,
+                            cert_until: *cert_until,
+                            ttl: ttl - 1,
+                        },
+                    );
+                    if let Ok(bytes) = forward.encode_to_vec() {
+                        let targets: Vec<SocketAddr> = self
+                            .table
+                            .lock()
+                            .unwrap()
+                            .list()
+                            .iter()
+                            .map(|peer| peer.addr)
+                            .filter(|addr| *addr != from)
+                            .collect();
+                        for addr in targets {
+                            let _ = self.link_for(addr).send_to(addr, &bytes);
+                        }
+                    }
                 }
             }
             if !keyed || admitted {
@@ -1279,6 +1322,7 @@ impl Shared {
                 sig,
                 cert_from,
                 cert_until,
+                ttl: MAX_RELAY_HOPS,
             }
         } else {
             let auth = match &self.key {
@@ -1297,6 +1341,7 @@ impl Shared {
                 sig: [0u8; 64],
                 cert_from: 0,
                 cert_until: 0,
+                ttl: MAX_RELAY_HOPS,
             }
         }
     }

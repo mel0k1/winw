@@ -735,6 +735,134 @@ fn pki_node(
 }
 
 #[test]
+fn relay_chain_delivers_across_two_relays() {
+    let hub = MemoryHub::new(0);
+    let relay1 = Node::start(NodeBuilder {
+        wid: Wid::random(),
+        alias: "chain-r1".into(),
+        port: 21071,
+        peer: Vec::new(),
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: Some(Arc::new(hub.attach(21071))),
+        key: None,
+        ca: None,
+        identity: None,
+        cert: None,
+        bind: Vec::new(),
+        relay: true,
+    })
+    .expect("relay1 starts");
+    let relay2 = Node::start(NodeBuilder {
+        wid: Wid::random(),
+        alias: "chain-r2".into(),
+        port: 21072,
+        peer: Vec::new(),
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: Some(Arc::new(hub.attach(21072))),
+        key: None,
+        ca: None,
+        identity: None,
+        cert: None,
+        bind: Vec::new(),
+        relay: true,
+    })
+    .expect("relay2 starts");
+    let r1_addr = "127.0.0.1:21071".parse().expect("r1 addr");
+    let r2_addr = "127.0.0.1:21072".parse().expect("r2 addr");
+    let a = Node::start(NodeBuilder {
+        wid: Wid::random(),
+        alias: "chain-a".into(),
+        port: 21073,
+        peer: vec![r1_addr],
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: Some(Arc::new(hub.attach(21073))),
+        key: None,
+        ca: None,
+        identity: None,
+        cert: None,
+        bind: Vec::new(),
+        relay: false,
+    })
+    .expect("a starts");
+    let b = Node::start(NodeBuilder {
+        wid: Wid::random(),
+        alias: "chain-b".into(),
+        port: 21074,
+        peer: vec![r2_addr],
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: Some(Arc::new(hub.attach(21074))),
+        key: None,
+        ca: None,
+        identity: None,
+        cert: None,
+        bind: Vec::new(),
+        relay: false,
+    })
+    .expect("b starts");
+    let target = a
+        .wait_peer(b.wid(), Duration::from_secs(5))
+        .expect("b discovered across two relay hops");
+    a.send_message(target, b"chain hello", Mode::Rely)
+        .expect("rely over chain");
+    let (src, data) = wait_message(&b, Duration::from_secs(10));
+    assert_eq!(src, a.wid());
+    assert_eq!(data, b"chain hello".to_vec());
+    for node in [a, b, relay1, relay2] {
+        node.shutdown();
+    }
+}
+
+#[test]
+fn relay_cycle_flood_terminates() {
+    let hub = MemoryHub::new(0);
+    let ports: [u16; 3] = [21081, 21082, 21083];
+    let addr_of = |index: usize| -> SocketAddr {
+        format!("127.0.0.1:{}", ports[index]).parse().expect("addr")
+    };
+    let mut nodes = Vec::new();
+    for (index, port) in ports.iter().enumerate() {
+        let peers: Vec<SocketAddr> = (0..3)
+            .filter(|other| *other != index)
+            .map(addr_of)
+            .collect();
+        let node = Node::start(NodeBuilder {
+            wid: Wid::random(),
+            alias: format!("ring-{port}"),
+            port: *port,
+            peer: peers,
+            discovery: false,
+            hello_period: Duration::from_millis(200),
+            link: Some(Arc::new(hub.attach(*port))),
+            key: None,
+            ca: None,
+            identity: None,
+            cert: None,
+            bind: Vec::new(),
+            relay: true,
+        })
+        .expect("ring relay starts");
+        nodes.push(node);
+    }
+    std::thread::sleep(Duration::from_millis(2000));
+    let before = hub.deliveries();
+    std::thread::sleep(Duration::from_millis(1500));
+    let after = hub.deliveries();
+    eprintln!("steady deliveries in 1.5s: {}", after - before);
+    assert!(
+        after - before < 1000,
+        "hello flood must stop on a relay cycle, got {} extra deliveries",
+        after - before
+    );
+    for node in nodes {
+        node.shutdown();
+    }
+}
+
+#[test]
 fn pki_nodes_exchange_messages() {
     let hub = MemoryHub::new(0);
     let (ca_secret, ca_pub) = winw_net::crypto::ca_keypair();
