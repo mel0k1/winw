@@ -66,8 +66,6 @@ pub fn load_or_create(path: &Path, alias_override: Option<&str>) -> NodeState {
     }
 }
 
-/// Stores or clears the relay token as a marked line; everything else in the
-/// state file is left untouched.
 pub fn set_relay_token(path: &Path, token: Option<[u8; RELAY_TOKEN_LEN]>) {
     let text = fs::read_to_string(path).unwrap_or_default();
     let kept: Vec<&str> = text

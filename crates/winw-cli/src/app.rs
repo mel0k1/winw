@@ -370,9 +370,9 @@ pub fn parse_token_hex(text: &str) -> Option<[u8; winw_net::crypto::RELAY_TOKEN_
 }
 
 pub fn parse_boot_peer(text: &str) -> Result<BootPeer, AppError> {
-    let (transport, rest) = if let Some(rest) = text.strip_prefix("tcp://") {
+    let (transport, rest) = if let Some(rest) = text.strip_prefix("tcp:") {
         (Some(Transport::Tcp), rest)
-    } else if let Some(rest) = text.strip_prefix("udp://") {
+    } else if let Some(rest) = text.strip_prefix("udp:") {
         (Some(Transport::Udp), rest)
     } else {
         (None, text)
@@ -504,4 +504,25 @@ fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boot_peer_scheme_parsing() {
+        let plain = parse_boot_peer("127.0.0.1:4001").expect("plain parses");
+        assert_eq!(plain.addr.port(), 4001);
+        assert!(plain.transport.is_none());
+        let hinted = parse_boot_peer("tcp:[::1]:4001").expect("tcp hint parses");
+        assert_eq!(hinted.transport, Some(Transport::Tcp));
+        assert_eq!(hinted.addr.port(), 4001);
+        let udp = parse_boot_peer("udp:127.0.0.1:4001").expect("udp hint parses");
+        assert_eq!(udp.transport, Some(Transport::Udp));
+        assert!(parse_boot_peer("nonsense").is_err());
+        assert_eq!(parse_transport("both"), Transport::Both);
+        assert_eq!(parse_transport("tcp"), Transport::Tcp);
+        assert_eq!(parse_transport("udp"), Transport::Udp);
+    }
 }

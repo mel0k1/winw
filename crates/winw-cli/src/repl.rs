@@ -46,7 +46,7 @@ pub fn run_node(options: NodeOptions<'_>) {
         match crate::app::parse_boot_peer(text) {
             Ok(peer) => peer_addrs.push(peer),
             Err(_) => {
-                eprintln!("ignoring bad --peer value {text:?}, expected ip:port or tcp://ip:port")
+                eprintln!("ignoring bad --peer value {text:?}, expected ip:port or tcp:ip:port")
             }
         }
     }
