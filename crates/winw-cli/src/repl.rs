@@ -1,11 +1,12 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::Duration;
 
 use winw_core::chunk;
-use winw_net::node::{Event, Mode, Node, NodeBuilder};
+use winw_net::node::{CertReload, Event, Mode, Node, NodeBuilder};
 
 use crate::common::{bench_frame, file_frame, resolve, text_frame};
 use crate::state::load_or_create;
@@ -58,6 +59,12 @@ pub fn run_node(options: NodeOptions<'_>) {
         }
     };
     let transport = crate::app::parse_transport(transport);
+    let cert_reload: Option<CertReload> = if pki.ca.is_some() {
+        let path = state.clone();
+        Some(Arc::new(move || crate::state::load_cert(&path)))
+    } else {
+        None
+    };
     let mut builder = NodeBuilder {
         wid: node_state.wid,
         alias: node_state.alias,
@@ -70,6 +77,7 @@ pub fn run_node(options: NodeOptions<'_>) {
         ca: pki.ca,
         identity: pki.identity,
         cert: pki.cert,
+        cert_reload,
         bind,
         relay,
         relay_token: parse_relay_token(relay_token).or(node_state.relay_token),
@@ -175,6 +183,7 @@ fn clone_builder(builder: &NodeBuilder) -> NodeBuilder {
         ca: builder.ca,
         identity: builder.identity.clone(),
         cert: builder.cert,
+        cert_reload: builder.cert_reload.clone(),
         bind: builder.bind.clone(),
         relay: builder.relay,
         relay_token: builder.relay_token,

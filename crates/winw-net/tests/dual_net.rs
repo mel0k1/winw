@@ -37,6 +37,7 @@ fn builder(
         ca: None,
         identity: None,
         cert: None,
+        cert_reload: None,
         bind: Vec::new(),
         relay,
         relay_token: None,

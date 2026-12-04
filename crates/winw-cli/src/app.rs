@@ -411,6 +411,12 @@ fn spawn_node(
         },
         None => node_state.relay_token,
     };
+    let cert_reload: Option<winw_net::node::CertReload> = pki.ca.map(|_| {
+        let path = state.to_path_buf();
+        let reload: winw_net::node::CertReload =
+            std::sync::Arc::new(move || crate::state::load_cert(&path));
+        reload
+    });
     Node::start(NodeBuilder {
         wid: node_state.wid,
         alias: node_state.alias,
@@ -423,6 +429,7 @@ fn spawn_node(
         ca: pki.ca,
         identity: pki.identity,
         cert: pki.cert,
+        cert_reload,
         bind: Vec::new(),
         relay: false,
         relay_token: token,

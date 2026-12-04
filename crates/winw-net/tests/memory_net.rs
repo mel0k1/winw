@@ -10,7 +10,7 @@ use winw_core::packet::{Body, Kind, Packet};
 use winw_core::wid::Wid;
 use winw_net::hub::{MemoryHub, MemoryLink};
 use winw_net::link::Link;
-use winw_net::node::{BootPeer, Event, Mode, Node, NodeBuilder, Transport};
+use winw_net::node::{BootPeer, Certificate, Event, Mode, Node, NodeBuilder, Transport};
 use winw_net::table::PeerInfo;
 
 type WireCapture = Arc<Mutex<Vec<(SocketAddr, Vec<u8>)>>>;
@@ -134,6 +134,7 @@ fn build(
         ca: None,
         identity: None,
         cert: None,
+        cert_reload: None,
         bind: Vec::new(),
         relay: false,
         relay_token: None,
@@ -184,6 +185,7 @@ fn relay_on_two_hubs(relay: bool) -> (Node, Node, Node) {
         ca: None,
         identity: None,
         cert: None,
+        cert_reload: None,
         bind: Vec::new(),
         relay,
         relay_token: None,
@@ -416,6 +418,7 @@ fn stolen_passphrase_cannot_decrypt_captured_traffic() {
         ca: None,
         identity: None,
         cert: None,
+        cert_reload: None,
         bind: Vec::new(),
         relay: false,
         relay_token: None,
@@ -484,6 +487,7 @@ fn compressible_message_travels_shrunk() {
         ca: None,
         identity: None,
         cert: None,
+        cert_reload: None,
         bind: Vec::new(),
         relay: false,
         relay_token: None,
@@ -540,6 +544,7 @@ fn direct_path_beats_relay() {
         ca: None,
         identity: None,
         cert: None,
+        cert_reload: None,
         bind: Vec::new(),
         relay: true,
         relay_token: None,
@@ -565,6 +570,7 @@ fn direct_path_beats_relay() {
         ca: None,
         identity: None,
         cert: None,
+        cert_reload: None,
         bind: Vec::new(),
         relay: false,
         relay_token: None,
@@ -622,6 +628,7 @@ fn rely_fails_over_between_relays() {
         ca: None,
         identity: None,
         cert: None,
+        cert_reload: None,
         bind: Vec::new(),
         relay: true,
         relay_token: None,
@@ -644,6 +651,7 @@ fn rely_fails_over_between_relays() {
         ca: None,
         identity: None,
         cert: None,
+        cert_reload: None,
         bind: Vec::new(),
         relay: true,
         relay_token: None,
@@ -666,6 +674,7 @@ fn rely_fails_over_between_relays() {
         ca: None,
         identity: None,
         cert: None,
+        cert_reload: None,
         bind: Vec::new(),
         relay: false,
         relay_token: None,
@@ -684,6 +693,7 @@ fn rely_fails_over_between_relays() {
         ca: None,
         identity: None,
         cert: None,
+        cert_reload: None,
         bind: Vec::new(),
         relay: false,
         relay_token: None,
@@ -751,6 +761,7 @@ fn pki_node(
             from: spec.cert_from,
             until: spec.cert_until,
         }),
+        cert_reload: None,
         bind: Vec::new(),
         relay: false,
         relay_token: None,
@@ -774,6 +785,7 @@ fn relay_chain_delivers_across_two_relays() {
         ca: None,
         identity: None,
         cert: None,
+        cert_reload: None,
         bind: Vec::new(),
         relay: true,
         relay_token: None,
@@ -792,6 +804,7 @@ fn relay_chain_delivers_across_two_relays() {
         ca: None,
         identity: None,
         cert: None,
+        cert_reload: None,
         bind: Vec::new(),
         relay: true,
         relay_token: None,
@@ -812,6 +825,7 @@ fn relay_chain_delivers_across_two_relays() {
         ca: None,
         identity: None,
         cert: None,
+        cert_reload: None,
         bind: Vec::new(),
         relay: false,
         relay_token: None,
@@ -830,6 +844,7 @@ fn relay_chain_delivers_across_two_relays() {
         ca: None,
         identity: None,
         cert: None,
+        cert_reload: None,
         bind: Vec::new(),
         relay: false,
         relay_token: None,
@@ -901,6 +916,7 @@ fn paths_rank_by_measured_rtt() {
         ca: None,
         identity: None,
         cert: None,
+        cert_reload: None,
         bind: Vec::new(),
         relay: true,
         relay_token: None,
@@ -921,6 +937,7 @@ fn paths_rank_by_measured_rtt() {
         ca: None,
         identity: None,
         cert: None,
+        cert_reload: None,
         bind: Vec::new(),
         relay: true,
         relay_token: None,
@@ -940,6 +957,7 @@ fn paths_rank_by_measured_rtt() {
         ca: None,
         identity: None,
         cert: None,
+        cert_reload: None,
         bind: Vec::new(),
         relay: false,
         relay_token: None,
@@ -963,6 +981,7 @@ fn paths_rank_by_measured_rtt() {
         ca: None,
         identity: None,
         cert: None,
+        cert_reload: None,
         bind: Vec::new(),
         relay: false,
         relay_token: None,
@@ -1030,6 +1049,7 @@ fn relay_token_rejects_non_holders() {
         ca: None,
         identity: None,
         cert: None,
+        cert_reload: None,
         bind: Vec::new(),
         relay: true,
         relay_token: Some(token),
@@ -1050,6 +1070,7 @@ fn relay_token_rejects_non_holders() {
         ca: None,
         identity: None,
         cert: None,
+        cert_reload: None,
         bind: Vec::new(),
         relay: false,
         relay_token: None,
@@ -1087,6 +1108,7 @@ fn relay_token_holders_cross_the_relay() {
         ca: None,
         identity: None,
         cert: None,
+        cert_reload: None,
         bind: Vec::new(),
         relay: true,
         relay_token: Some(token),
@@ -1110,6 +1132,7 @@ fn relay_token_holders_cross_the_relay() {
                 ca: None,
                 identity: None,
                 cert: None,
+                cert_reload: None,
                 bind: Vec::new(),
                 relay: false,
                 relay_token: Some(token),
@@ -1159,6 +1182,7 @@ fn relay_cycle_flood_terminates() {
             ca: None,
             identity: None,
             cert: None,
+            cert_reload: None,
             bind: Vec::new(),
             relay: true,
             relay_token: None,
@@ -1385,6 +1409,117 @@ fn keyed_node_ignores_unconfirmed_sources() {
     assert_eq!(src, a.wid());
     assert_eq!(data, payload);
     intruder.shutdown();
+    a.shutdown();
+    b.shutdown();
+}
+
+#[test]
+fn pki_certificate_reload_rotates_identity() {
+    let hub = MemoryHub::new(0);
+    let (ca_sign, _) = winw_net::crypto::ca_keypair();
+    let a_wid = Wid::random();
+    let b_wid = Wid::random();
+    let id_a = winw_net::crypto::identity_key();
+    let id_b = winw_net::crypto::identity_key();
+    let now = winw_net::crypto::now_secs();
+    let a_port = 21110;
+    let b_port = 21111;
+    let a_link = hub.attach(a_port);
+    let b_link = hub.attach(b_port);
+    let b_addr = b_link.addr();
+    let a_addr = a_link.addr();
+    let reload_for = |wid: Wid,
+                      id_pub: [u8; 32]|
+     -> Arc<dyn Fn() -> Option<Certificate> + Send + Sync> {
+        let ca = ca_sign.clone();
+        Arc::new(move || {
+            let now = winw_net::crypto::now_secs();
+            Some(Certificate {
+                sig: winw_net::crypto::sign_cert(&ca, wid, &id_pub, now, now + 600),
+                from: now,
+                until: now + 600,
+            })
+        })
+    };
+    let a = Node::start(NodeBuilder {
+        wid: a_wid,
+        alias: "alpha".to_owned(),
+        port: a_port,
+        peer: vec![BootPeer::plain(b_addr)],
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: Some(Arc::new(a_link)),
+        key: None,
+        ca: Some(ca_sign.verifying_key()),
+        identity: Some(id_a.clone()),
+        cert: Some(Certificate {
+            sig: winw_net::crypto::sign_cert(
+                &ca_sign,
+                a_wid,
+                &id_a.verifying_key().to_bytes(),
+                now - 1,
+                now + 100,
+            ),
+            from: now - 1,
+            until: now + 100,
+        }),
+        cert_reload: Some(reload_for(a_wid, id_a.verifying_key().to_bytes())),
+        bind: Vec::new(),
+        relay: false,
+        relay_token: None,
+        transport: Transport::Udp,
+    })
+    .expect("node starts");
+    let b = Node::start(NodeBuilder {
+        wid: b_wid,
+        alias: "beta".to_owned(),
+        port: b_port,
+        peer: vec![BootPeer::plain(a_addr)],
+        discovery: false,
+        hello_period: Duration::from_millis(200),
+        link: Some(Arc::new(b_link)),
+        key: None,
+        ca: Some(ca_sign.verifying_key()),
+        identity: Some(id_b.clone()),
+        cert: Some(Certificate {
+            sig: winw_net::crypto::sign_cert(
+                &ca_sign,
+                b_wid,
+                &id_b.verifying_key().to_bytes(),
+                now - 1,
+                now + 100,
+            ),
+            from: now - 1,
+            until: now + 100,
+        }),
+        cert_reload: Some(reload_for(b_wid, id_b.verifying_key().to_bytes())),
+        bind: Vec::new(),
+        relay: false,
+        relay_token: None,
+        transport: Transport::Udp,
+    })
+    .expect("node starts");
+    let target = wait_peer(&a, &b, Duration::from_secs(5));
+    let payload: Vec<u8> = (0..20_000u32).map(|i| (i % 173) as u8).collect();
+    a.send_message(target, &payload, Mode::Rely)
+        .expect("rely delivers");
+    let (src, data) = wait_message(&b, Duration::from_secs(10));
+    assert_eq!(src, a_wid);
+    assert_eq!(data, payload);
+    let (_, until_before) = a.certificate_window().expect("certificate");
+    assert!(a.reload_certificate(), "certificate is due for renewal");
+    let (from_after, until_after) = a.certificate_window().expect("certificate");
+    assert!(until_after > until_before);
+    assert!(from_after > now - 1);
+    assert!(!a.reload_certificate(), "renewed certificate is not due");
+    assert!(b.reload_certificate());
+    std::thread::sleep(Duration::from_millis(600));
+    let back = wait_peer(&b, &a, Duration::from_secs(5));
+    b.send_message(back, b"rotated", Mode::Rely)
+        .expect("rely delivers after rotation");
+    let (src, data) = wait_message(&a, Duration::from_secs(10));
+    assert_eq!(src, b_wid);
+    assert_eq!(data, b"rotated".to_vec());
     a.shutdown();
     b.shutdown();
 }

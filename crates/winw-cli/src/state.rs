@@ -66,6 +66,17 @@ pub fn load_or_create(path: &Path, alias_override: Option<&str>) -> NodeState {
     }
 }
 
+pub fn load_cert(path: &Path) -> Option<winw_net::node::Certificate> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    lines.next()?;
+    lines.next()?;
+    let sig = lines.next().and_then(|line| decode_hex64(line.trim()))?;
+    let from = lines.next().and_then(|line| decode_hex_u64(line.trim()))?;
+    let until = lines.next().and_then(|line| decode_hex_u64(line.trim()))?;
+    Some(winw_net::node::Certificate { sig, from, until })
+}
+
 pub fn set_relay_token(path: &Path, token: Option<[u8; RELAY_TOKEN_LEN]>) {
     let text = fs::read_to_string(path).unwrap_or_default();
     let kept: Vec<&str> = text

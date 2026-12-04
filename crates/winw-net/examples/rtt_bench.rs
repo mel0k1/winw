@@ -142,6 +142,7 @@ fn start_node(
         ca: None,
         identity: None,
         cert: None,
+        cert_reload: None,
         bind: Vec::new(),
         relay: false,
         relay_token: None,

@@ -106,6 +106,13 @@ pub fn cert_in_window(from: u64, until: u64, now: u64) -> bool {
     now + CERT_GRACE_SECS >= from && now <= until + CERT_GRACE_SECS
 }
 
+pub fn cert_supersedes(seen: Option<u64>, cert_from: u64) -> bool {
+    match seen {
+        Some(seen) => cert_from >= seen,
+        None => true,
+    }
+}
+
 pub fn verify_cert(
     ca: &VerifyingKey,
     wid: Wid,
@@ -503,6 +510,14 @@ mod tests {
         assert!(cert_in_window(1000, 2000, 999), "grace covers mild skew");
         assert!(cert_in_window(1000, 2000, 970), "grace edge is inclusive");
         assert!(!cert_in_window(1000, 2000, 968));
+    }
+
+    #[test]
+    fn cert_supersedes_rejects_older_windows() {
+        assert!(cert_supersedes(None, 100));
+        assert!(cert_supersedes(Some(100), 100));
+        assert!(cert_supersedes(Some(100), 200));
+        assert!(!cert_supersedes(Some(200), 100));
     }
 
     #[test]

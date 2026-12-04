@@ -64,6 +64,9 @@ pub const PROBE_BW_CYCLE: [f64; 8] = [1.25, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
 pub const STARTUP_EXIT_GROWTH: f64 = 1.25;
 pub const PROBE_RTT_CWND: usize = RELY_WINDOW_MIN;
 pub const PROBE_RTT_DURATION: Duration = Duration::from_millis(200);
+pub const CERT_RENEW_BEFORE_SECS: u64 = 300;
+
+pub type CertReload = Arc<dyn Fn() -> Option<Certificate> + Send + Sync>;
 
 fn compress_message(data: &[u8]) -> (Cow<'_, [u8]>, bool) {
     if data.len() < MESSAGE_COMPRESS_MIN {
@@ -158,7 +161,9 @@ struct Shared {
     key: Option<[u8; KEY_LEN]>,
     ca: Option<VerifyingKey>,
     identity: Option<SigningKey>,
-    cert: Option<Certificate>,
+    cert: Mutex<Option<Certificate>>,
+    cert_reload: Option<CertReload>,
+    cert_floor: Arc<Mutex<HashMap<Wid, u64>>>,
     eph_sec: [u8; KEY_LEN],
     eph_pub: [u8; KEY_LEN],
     gateways: Vec<SocketAddr>,
@@ -216,6 +221,7 @@ pub struct NodeBuilder {
     pub ca: Option<VerifyingKey>,
     pub identity: Option<SigningKey>,
     pub cert: Option<Certificate>,
+    pub cert_reload: Option<CertReload>,
     pub bind: Vec<IpAddr>,
     pub relay: bool,
     pub relay_token: Option<[u8; crate::crypto::RELAY_TOKEN_LEN]>,
@@ -332,7 +338,9 @@ impl Node {
             key: builder.key,
             ca: builder.ca,
             identity: builder.identity,
-            cert: builder.cert,
+            cert: Mutex::new(builder.cert),
+            cert_reload: builder.cert_reload,
+            cert_floor: Arc::new(Mutex::new(HashMap::new())),
             eph_sec,
             eph_pub,
             gateways: builder.peer.iter().map(|peer| peer.addr).collect(),
@@ -454,6 +462,33 @@ impl Node {
             std::thread::sleep(Duration::from_millis(50));
         }
         None
+    }
+
+    pub fn reload_certificate(&self) -> bool {
+        let swapped = self.shared.reload_certificate();
+        if swapped {
+            let targets: Vec<SocketAddr> = self
+                .shared
+                .table
+                .lock()
+                .unwrap()
+                .list()
+                .iter()
+                .map(|peer| peer.addr)
+                .collect();
+            for addr in targets {
+                self.shared.send_hello(addr);
+            }
+        }
+        swapped
+    }
+
+    pub fn certificate_window(&self) -> Option<(u64, u64)> {
+        self.shared
+            .cert
+            .lock()
+            .unwrap()
+            .map(|certificate| (certificate.from, certificate.until))
     }
 
     pub fn ping(&self, peer: PeerInfo, timeout: Duration) -> Option<Duration> {
@@ -1210,6 +1245,19 @@ fn sweeper_loop(shared: Arc<Shared>) {
         for wid in removed {
             let _ = shared.events.send(Event::PeerDown { wid });
         }
+        if shared.reload_certificate() {
+            let targets: Vec<SocketAddr> = shared
+                .table
+                .lock()
+                .unwrap()
+                .list()
+                .iter()
+                .map(|peer| peer.addr)
+                .collect();
+            for addr in targets {
+                shared.send_hello(addr);
+            }
+        }
         {
             let expired: Vec<(Wid, SocketAddr, Transport)> = {
                 let mut pings = shared.pings.lock().unwrap();
@@ -1274,10 +1322,44 @@ fn sweeper_loop(shared: Arc<Shared>) {
             .lock()
             .unwrap()
             .retain(|wid, _| known.contains(wid));
+        shared
+            .cert_floor
+            .lock()
+            .unwrap()
+            .retain(|wid, _| known.contains(wid));
     }
 }
 
 impl Shared {
+    fn reload_certificate(&self) -> bool {
+        let Some(reload) = &self.cert_reload else {
+            return false;
+        };
+        let due = self
+            .cert
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|certificate| {
+                crypto::now_secs() + CERT_RENEW_BEFORE_SECS >= certificate.until
+            });
+        if !due {
+            return false;
+        }
+        let Some(candidate) = reload() else {
+            return false;
+        };
+        let mut slot = self.cert.lock().unwrap();
+        if slot
+            .as_ref()
+            .is_some_and(|current| candidate.until <= current.until)
+        {
+            return false;
+        }
+        *slot = Some(candidate);
+        true
+    }
+
     fn handle_incoming(&self, bytes: &mut [u8], from: SocketAddr, transport: Transport) {
         self.transports.lock().unwrap().insert(from, transport);
         let peeked = match Packet::peek(bytes) {
@@ -1452,6 +1534,16 @@ impl Shared {
             if !crypto::verify_cert(ca, packet.src, id_pub, *cert_from, *cert_until, cert) {
                 return;
             }
+            if !crypto::cert_supersedes(
+                self.cert_floor.lock().unwrap().get(&packet.src).copied(),
+                *cert_from,
+            ) {
+                return;
+            }
+            self.cert_floor
+                .lock()
+                .unwrap()
+                .insert(packet.src, *cert_from);
             if !crypto::verify_hello_sig(&id, packet.src, packet.dst, nonce, alias, eph, sig) {
                 return;
             }
@@ -1706,7 +1798,7 @@ impl Shared {
             let sig =
                 crypto::sign_hello(identity, self.wid, to, &nonce, &self.alias, &self.eph_pub);
             let id_pub = identity.verifying_key().to_bytes();
-            let (cert, cert_from, cert_until) = match self.cert {
+            let (cert, cert_from, cert_until) = match &*self.cert.lock().unwrap() {
                 Some(certificate) => (certificate.sig, certificate.from, certificate.until),
                 None => ([0u8; 64], 0, 0),
             };
