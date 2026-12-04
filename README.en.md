@@ -96,14 +96,16 @@ push rate, delivery not guaranteed: 4 MiB in 0.01s = 4403.6 Mbps
 
 On a 20 ms RTT link (the rtt_bench example) RELY does 503.7 Mbps versus 88 Mbps before pipelining; repeated sends in the same process reach 566 Mbps because the window and the RTT estimate live between messages.
 
-The window slides over blocks and breathes by AIMD rules:
+A BBR phase machine drives the window and the pacing rate (set WINW_NO_BBR to return to the old AIMD behavior):
 
-- it starts at 8 blocks (RELY_WINDOW_MIN), doubles on every clean round, peaks at 64 blocks (RELY_WINDOW_MAX);
-- on timeouts or acknowledgment gaps it halves to ssthresh;
-- RTT is tracked with an EWMA (srtt, rttvar), a block timeout equals `srtt + 4 rttvar` floored at 30 ms and capped at 3 seconds; a timeout on a block with visible progress only resends segments and never cuts the window;
+- it starts at 8 blocks (RELY_WINDOW_MIN): the window grows toward two BDPs (bw × srtt) and the pacing rate runs at twice the bandwidth estimate;
+- once bandwidth growth drops below 25% per round the flow drains: the window slides to one BDP and the rate halves;
+- then it probes bandwidth: the rate cycles 1.25/1.0 per RTT round while the window holds near two BDPs, capped at 256 blocks (RELY_BDP_MAX);
+- when the connection idles past the RTprop window the window collapses to the minimum for 200 ms (probe_rtt) and comes back;
+- loss still halves the window to ssthresh; RTT is tracked with an EWMA (srtt, rttvar), a block timeout equals `srtt + 4 rttvar` floored at 30 ms and capped at 3 seconds, and a timeout on a block with visible progress only resends segments;
 - flow state persists in the node: the next message to a peer starts from the achieved window, not from scratch.
 
-Acknowledgments are coalesced per block, and the acknowledgment queue is drained fully before timeout scans. Sends are paced at the measured delivery rate - bounded below by 128 packets per millisecond and above by twice that floor with a 192 KB burst so pacing does not turn into kernel-level drops.
+Acknowledgments are coalesced per block, and the acknowledgment queue is drained fully before timeout scans. Sends are paced at the bandwidth estimate multiplied by the current phase gain - bounded below by 128 packets per millisecond and above by twice that floor with a 192 KB burst so pacing does not turn into kernel-level drops.
 
 The receive path makes no extra copies:
 
@@ -114,7 +116,7 @@ The receive path makes no extra copies:
 
 The rtt_bench counts allocations across the send-and-deliver window of a 4 MiB keyed pair: 12,448 down to 8,345, the remainder being the test hub and the delay emulator, not the codec.
 
-Reassembly memory is capped by a 32 MiB per-node budget: the buffer is reserved at the first segment and returned on completion, timeout expiry, or a forged oversized seg_count - one fake packet no longer costs the node sixteen megabytes.
+Reassembly memory is capped by a 32 MiB per-node budget: the flat buffer is allocated upfront at the full message size, with no growth through reallocs, and returned on completion, timeout expiry, or a forged oversized seg_count - one fake packet no longer costs the node sixteen megabytes.
 
 The send side is allocation-free per datagram too: encryption lands in a thread-reused scratch (encrypt_in_place), the packet encodes into a neighboring scratch and goes to the socket. The rtt_bench counts sender-call allocations: 12,300 down to 4,111 for a 4 MiB FAST message, and all four thousand are the test hub's copy, not the codec; encrypted RELY went 29,404 to 21,165, the rest being receive and acknowledgment bookkeeping. Encryption is now fail-closed: an encrypt_in_place failure clears the buffer and the segment is not sent (the old seal() leaked plaintext on failure). FAST is still capped by syscalls only. Real LAN numbers will differ.
 
@@ -160,7 +162,7 @@ A passphrase only tells "ours vs theirs". The `--ca <hex>` flag switches to cert
 
 ## what is missing
 
-In phrase mode peer identity can be proven no stronger than phrase knowledge - the `--ca` mode adds personal identities, but compromising the CA key compromises the whole group. Certificates are short-lived: `winw cert --rotate` reissues with a fresh identity key and window, and the receiver drops expired certificates against its own clock, so a stolen key-and-cert pair works only until the window ends - there is still no revocation list or online CA. Path metrics are RTT and loss per address-transport pair; bandwidth is not measured per path, and the probes share a budget of eight per hello period among all stale paths. Congestion control is rough: the window halves only on silent blocks and repair-round gaps, without telling link load apart from host jitter.
+In phrase mode peer identity can be proven no stronger than phrase knowledge - the `--ca` mode adds personal identities, but compromising the CA key compromises the whole group. Certificates are short-lived and the node rotates them on its own: within 300 seconds of expiry it re-reads the state file, picks up a certificate reissued by `winw cert` and sends fresh hellos - the CA secret never enters node memory. A hello carrying a certificate older than the last one seen from that peer is dropped, so replaying a stale certificate cannot bring an actor back. There is still no revocation list or online CA: rotation rests on the short window, the state-file re-read and the monotonic cert_from. Path metrics are RTT and loss per address-transport pair; bandwidth is not measured per path, and the probes share a budget of eight per hello period among all stale paths. The BBR estimates live per peer, not per transport; there is no ECN, and the window still halves on silent blocks.
 
 ## license
 
