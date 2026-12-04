@@ -73,7 +73,7 @@ pub struct Reassembler {
 impl Reassembler {
     pub fn new(seg_count: u16) -> Self {
         Reassembler {
-            buf: Vec::new(),
+            buf: Vec::with_capacity(seg_count as usize * SEG_MAX),
             seen: vec![false; seg_count as usize],
             filled: 0,
             last_len: 0,
@@ -165,6 +165,18 @@ mod tests {
         re.insert(9, &[0]);
         assert!(re.complete().is_none());
         assert!(!re.has(9));
+    }
+
+    #[test]
+    fn reassembler_reserves_flat_capacity_upfront() {
+        let mut re = Reassembler::new(16);
+        re.insert(15, &[9u8; 3]);
+        assert_eq!(re.buf.capacity(), 16 * SEG_MAX);
+        re.insert(0, &[1u8; SEG_MAX]);
+        re.insert(7, &[2u8; SEG_MAX]);
+        assert_eq!(re.buf.capacity(), 16 * SEG_MAX);
+        re.insert(3, &[3u8; SEG_MAX]);
+        assert_eq!(re.buf.capacity(), 16 * SEG_MAX);
     }
 
     #[test]
