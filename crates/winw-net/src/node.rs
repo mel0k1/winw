@@ -34,6 +34,11 @@ thread_local! {
     static SEAL_SCRATCH: std::cell::RefCell<Vec<u8>> =
         std::cell::RefCell::new(Vec::with_capacity(MAX_DATAGRAM + 64));
 }
+fn bbr_disabled() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| std::env::var("WINW_NO_BBR").is_ok())
+}
+
 pub const SWEEP_PERIOD: Duration = Duration::from_secs(2);
 pub const PARTIAL_TTL: Duration = Duration::from_secs(30);
 pub const RTO_INITIAL: Duration = Duration::from_millis(150);
@@ -45,7 +50,6 @@ pub const RELY_WINDOW_MAX: usize = 64;
 pub const ACK_COALESCE: Duration = Duration::from_millis(10);
 pub const PACING_BURST: usize = 128;
 pub const PACING_MIN_BPS: f64 = (PACING_BURST * 1024 * 1000) as f64;
-pub const PACING_GAIN: f64 = 1.0;
 pub const BDP_GAIN: f64 = 2.0;
 pub const BW_WINDOW: Duration = Duration::from_secs(10);
 pub const RTPROP_WINDOW: Duration = Duration::from_secs(10);
@@ -54,6 +58,12 @@ pub const PACING_MAX_BPS: f64 = PACING_MIN_BPS * 2.0;
 pub const RELY_BDP_MAX: usize = 256;
 pub const MESSAGE_COMPRESS_MIN: usize = 64;
 pub const PATH_PROBE: Duration = Duration::from_millis(1500);
+pub const STARTUP_PACING_GAIN: f64 = 2.0;
+pub const DRAIN_PACING_GAIN: f64 = 0.5;
+pub const PROBE_BW_CYCLE: [f64; 8] = [1.25, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+pub const STARTUP_EXIT_GROWTH: f64 = 1.25;
+pub const PROBE_RTT_CWND: usize = RELY_WINDOW_MIN;
+pub const PROBE_RTT_DURATION: Duration = Duration::from_millis(200);
 
 fn compress_message(data: &[u8]) -> (Cow<'_, [u8]>, bool) {
     if data.len() < MESSAGE_COMPRESS_MIN {
@@ -658,6 +668,8 @@ impl Node {
         let mut first_flight: Option<Instant> = None;
         let mut any_ack = false;
         while outcome.is_ok() && (launched < total_blocks || !flights.is_empty()) {
+            flow.advance(Instant::now());
+            pacer.set_rate(flow.pacing_bps);
             while flights.len() < flow.cwnd && launched < total_blocks {
                 let flight = BlockFlight::new(launched, seg_count, flow.rto());
                 for seg in 0..flight.count {
@@ -835,12 +847,22 @@ struct Pacer {
 
 impl Pacer {
     fn new(rate_bps: f64) -> Self {
-        let burst_bytes = (rate_bps * 0.005).clamp(8.0 * chunk::SEG_MAX as f64, 192.0 * 1024.0);
-        Pacer {
-            rate_bps,
-            burst_bytes,
-            remaining: burst_bytes,
+        let mut pacer = Pacer {
+            rate_bps: 1.0,
+            burst_bytes: 0.0,
+            remaining: 0.0,
+        };
+        pacer.set_rate(rate_bps.max(1.0));
+        pacer.remaining = pacer.burst_bytes;
+        pacer
+    }
+
+    fn set_rate(&mut self, rate_bps: f64) {
+        if rate_bps < 1.0 {
+            return;
         }
+        self.rate_bps = rate_bps;
+        self.burst_bytes = (rate_bps * 0.005).clamp(8.0 * chunk::SEG_MAX as f64, 192.0 * 1024.0);
     }
 
     fn wait(&mut self) {
@@ -858,6 +880,15 @@ pub struct FlowInfo {
     pub cwnd: usize,
     pub srtt: Option<Duration>,
     pub bw_mbps: Option<f64>,
+    pub phase: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BbrPhase {
+    Startup,
+    Drain,
+    ProbeBw,
+    ProbeRtt,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -877,6 +908,12 @@ struct Flow {
     rtprop_us: Option<u64>,
     rtprop_at: Option<Instant>,
     pacing_bps: f64,
+    phase: BbrPhase,
+    cycle_pos: usize,
+    round_bw: Option<u64>,
+    drain_until: Option<Instant>,
+    probe_rtt_until: Option<Instant>,
+    round_at: Instant,
 }
 
 impl Flow {
@@ -897,6 +934,12 @@ impl Flow {
             rtprop_us: None,
             rtprop_at: None,
             pacing_bps: PACING_MIN_BPS,
+            phase: BbrPhase::Startup,
+            cycle_pos: 0,
+            round_bw: None,
+            drain_until: None,
+            probe_rtt_until: None,
+            round_at: Instant::now(),
         }
     }
 
@@ -923,11 +966,10 @@ impl Flow {
     }
 
     fn note_delivery(&mut self, rtt: Duration, bytes: usize, now: Instant) {
-        if std::env::var("WINW_NO_BBR").is_ok() {
-            self.sample(rtt);
+        self.sample(rtt);
+        if bbr_disabled() {
             return;
         }
-        self.sample(rtt);
         let us = rtt.as_micros() as u64;
         let expired = match self.rtprop_at {
             Some(at) => now.saturating_duration_since(at) >= RTPROP_WINDOW,
@@ -958,23 +1000,113 @@ impl Flow {
                     .map(|&(_, rate)| rate)
                     .max()
                     .or(Some(newest.1));
-                let bw = self.bw_bps.unwrap_or(0) as f64;
-                self.pacing_bps = if bw > 0.0 {
-                    (PACING_GAIN * bw).clamp(PACING_MIN_BPS, PACING_MAX_BPS)
-                } else {
-                    PACING_MIN_BPS
-                };
-                if let Some(prop_us) = self.rtprop_us {
-                    let block_bytes = (chunk::SEG_MAX * 256) as f64;
-                    let bdp_blocks = (bw * prop_us as f64 / 1_000_000.0 / block_bytes) as usize;
-                    let target = ((bdp_blocks as f64 * BDP_GAIN) as usize).min(RELY_BDP_MAX);
-                    if target > self.cwnd {
-                        self.cwnd = target;
+                if self.phase == BbrPhase::Startup {
+                    if let Some(previous) = self.round_bw {
+                        let rate = self.bw_bps.unwrap_or(0) as f64;
+                        if rate > 0.0 && rate < previous as f64 * STARTUP_EXIT_GROWTH {
+                            self.phase = BbrPhase::Drain;
+                            self.drain_until =
+                                Some(now + Duration::from_micros(self.round_period_us()));
+                        }
                     }
+                    self.round_bw = self.bw_bps;
                 }
             }
             self.delivered_at = Some(now);
             self.delivered_mark = self.delivered_bytes;
+        }
+        self.advance(now);
+    }
+
+    fn phase_name(&self) -> &'static str {
+        match self.phase {
+            BbrPhase::Startup => "startup",
+            BbrPhase::Drain => "drain",
+            BbrPhase::ProbeBw => "probe_bw",
+            BbrPhase::ProbeRtt => "probe_rtt",
+        }
+    }
+
+    fn pacing_gain(&self) -> f64 {
+        match self.phase {
+            BbrPhase::Startup => STARTUP_PACING_GAIN,
+            BbrPhase::Drain => DRAIN_PACING_GAIN,
+            BbrPhase::ProbeBw => PROBE_BW_CYCLE[self.cycle_pos],
+            BbrPhase::ProbeRtt => 1.0,
+        }
+    }
+
+    fn cwnd_gain(&self) -> f64 {
+        match self.phase {
+            BbrPhase::Drain => 1.0,
+            _ => BDP_GAIN,
+        }
+    }
+
+    fn round_period_us(&self) -> u64 {
+        self.srtt_us
+            .unwrap_or(RTO_FLOOR.as_micros() as u64)
+            .max(MIN_SAMPLE_INTERVAL.as_micros() as u64)
+    }
+
+    fn advance(&mut self, now: Instant) {
+        if bbr_disabled() {
+            return;
+        }
+        match self.phase {
+            BbrPhase::Drain => {
+                if self.drain_until.is_some_and(|until| now >= until) {
+                    self.phase = BbrPhase::ProbeBw;
+                    self.cycle_pos = 0;
+                    self.round_at = now;
+                }
+            }
+            BbrPhase::ProbeBw => {
+                if self
+                    .rtprop_at
+                    .is_some_and(|at| now.saturating_duration_since(at) >= RTPROP_WINDOW)
+                {
+                    self.phase = BbrPhase::ProbeRtt;
+                    self.probe_rtt_until = Some(now + PROBE_RTT_DURATION);
+                } else if now.saturating_duration_since(self.round_at).as_micros() as u64
+                    >= self.round_period_us()
+                {
+                    self.cycle_pos = (self.cycle_pos + 1) % PROBE_BW_CYCLE.len();
+                    self.round_at = now;
+                }
+            }
+            BbrPhase::ProbeRtt => {
+                if self.probe_rtt_until.is_some_and(|until| now >= until) {
+                    self.phase = BbrPhase::ProbeBw;
+                    self.cycle_pos = 0;
+                    self.round_at = now;
+                    self.rtprop_at = Some(now);
+                }
+            }
+            BbrPhase::Startup => {}
+        }
+        let bw = self.bw_bps.unwrap_or(0) as f64;
+        self.pacing_bps = if bw > 0.0 {
+            (self.pacing_gain() * bw).clamp(PACING_MIN_BPS, PACING_MAX_BPS)
+        } else {
+            PACING_MIN_BPS
+        };
+        if bw > 0.0 {
+            if let Some(prop_us) = self.rtprop_us {
+                let block_bytes = (chunk::SEG_MAX * 256) as f64;
+                let bdp_blocks = (bw * prop_us as f64 / 1_000_000.0 / block_bytes) as usize;
+                let target = ((bdp_blocks as f64 * self.cwnd_gain()) as usize)
+                    .clamp(RELY_WINDOW_MIN, RELY_BDP_MAX);
+                match self.phase {
+                    BbrPhase::ProbeRtt => self.cwnd = PROBE_RTT_CWND,
+                    BbrPhase::Drain => self.cwnd = self.cwnd.min(target).max(RELY_WINDOW_MIN),
+                    _ => {
+                        if target > self.cwnd {
+                            self.cwnd = target;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1001,6 +1133,7 @@ impl Flow {
             cwnd: self.cwnd,
             srtt: self.srtt_us.map(Duration::from_micros),
             bw_mbps: self.bw_bps.map(|bw| bw as f64 / 1_000_000.0),
+            phase: self.phase_name(),
         }
     }
 }
@@ -1814,6 +1947,112 @@ mod tests {
         assert!(bw > 0);
         assert!(flow.pacing_bps >= PACING_MIN_BPS);
         assert!(flow.pacing_bps <= PACING_MAX_BPS, "pacing respects the cap");
+    }
+
+    #[test]
+    fn flow_startup_exits_to_drain_on_bw_plateau() {
+        let mut flow = Flow::new();
+        let base = Instant::now();
+        for step in 0..3u64 {
+            flow.note_delivery(
+                Duration::from_millis(50),
+                10 * 1024 * 1024,
+                base + Duration::from_millis(step * 25),
+            );
+        }
+        assert_eq!(flow.phase_name(), "drain");
+        let bw = flow.bw_bps.expect("bandwidth known");
+        assert_eq!(
+            flow.pacing_bps,
+            (DRAIN_PACING_GAIN * bw as f64).clamp(PACING_MIN_BPS, PACING_MAX_BPS)
+        );
+        assert!(
+            (70..=90).contains(&flow.cwnd),
+            "drain pulls the window toward one bdp, got {}",
+            flow.cwnd
+        );
+        flow.advance(base + Duration::from_millis(101));
+        assert_eq!(flow.phase_name(), "probe_bw");
+        assert_eq!(flow.cycle_pos, 0);
+        assert_eq!(
+            flow.pacing_bps,
+            (PROBE_BW_CYCLE[0] * bw as f64).clamp(PACING_MIN_BPS, PACING_MAX_BPS)
+        );
+    }
+
+    #[test]
+    fn flow_probe_bw_cycles_pacing_gains_per_rtt() {
+        let mut flow = Flow::new();
+        let base = Instant::now();
+        for step in 0..3u64 {
+            flow.note_delivery(
+                Duration::from_millis(50),
+                4_000_000,
+                base + Duration::from_millis(step * 25),
+            );
+        }
+        flow.advance(base + Duration::from_millis(101));
+        assert_eq!(flow.phase_name(), "probe_bw");
+        let bw = flow.bw_bps.expect("bandwidth known");
+        assert!(bw > 159_000_000 && bw < 161_000_000, "bw is {bw}");
+        flow.advance(base + Duration::from_millis(152));
+        assert_eq!(flow.cycle_pos, 1);
+        assert_eq!(
+            flow.pacing_bps,
+            (PROBE_BW_CYCLE[1] * bw as f64).clamp(PACING_MIN_BPS, PACING_MAX_BPS)
+        );
+    }
+
+    #[test]
+    fn flow_probe_rtt_collapses_window_when_rtprop_stales() {
+        let mut flow = Flow::new();
+        let base = Instant::now();
+        for step in 0..3u64 {
+            flow.note_delivery(
+                Duration::from_millis(50),
+                10 * 1024 * 1024,
+                base + Duration::from_millis(step * 25),
+            );
+        }
+        flow.advance(base + Duration::from_millis(101));
+        assert_eq!(flow.phase_name(), "probe_bw");
+        assert!(flow.cwnd > PROBE_RTT_CWND);
+        flow.rtprop_at = Some(base - Duration::from_secs(11));
+        flow.advance(base + Duration::from_millis(110));
+        assert_eq!(flow.phase_name(), "probe_rtt");
+        assert_eq!(flow.cwnd, PROBE_RTT_CWND);
+        flow.advance(base + Duration::from_millis(320));
+        assert_eq!(flow.phase_name(), "probe_bw");
+        assert!(flow.cwnd > PROBE_RTT_CWND);
+    }
+
+    #[test]
+    fn flow_window_stays_within_bounds_across_phases() {
+        let mut flow = Flow::new();
+        let base = Instant::now();
+        for step in 0..3u64 {
+            flow.note_delivery(
+                Duration::from_millis(50),
+                10 * 1024 * 1024,
+                base + Duration::from_millis(step * 25),
+            );
+        }
+        for extra in 0..40u64 {
+            flow.advance(base + Duration::from_millis(101 + extra * 50));
+        }
+        assert!(flow.cwnd >= RELY_WINDOW_MIN);
+        assert!(flow.cwnd <= RELY_BDP_MAX);
+        assert!(flow.pacing_bps >= PACING_MIN_BPS);
+        assert!(flow.pacing_bps <= PACING_MAX_BPS);
+    }
+
+    #[test]
+    fn pacer_follows_rate_updates() {
+        let mut pacer = Pacer::new(1024.0 * 1024.0);
+        pacer.set_rate(200.0 * 1024.0 * 1024.0);
+        assert_eq!(pacer.rate_bps, 200.0 * 1024.0 * 1024.0);
+        pacer.set_rate(0.0);
+        assert_eq!(pacer.rate_bps, 200.0 * 1024.0 * 1024.0);
     }
 
     #[test]
