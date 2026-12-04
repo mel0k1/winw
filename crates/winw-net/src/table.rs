@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -10,6 +11,7 @@ pub const PEER_TTL: Duration = Duration::from_secs(20);
 pub const HANDSHAKE_TTL: Duration = Duration::from_secs(60);
 pub const PATH_MAX: usize = 4;
 pub const PATH_PENALTY: Duration = Duration::from_secs(15);
+pub const RTT_TIE_PCT: u64 = 10;
 
 #[derive(Debug, Clone)]
 pub struct Path {
@@ -101,10 +103,13 @@ impl PeerTable {
         via_gateway: bool,
         transport: Transport,
     ) {
-        if let Some(path) = entry.paths.iter_mut().find(|path| path.addr == addr) {
+        if let Some(path) = entry
+            .paths
+            .iter_mut()
+            .find(|path| path.addr == addr && path.transport == transport)
+        {
             path.last_seen = Instant::now();
             path.via_gateway = via_gateway;
-            path.transport = transport;
             path.penalty_until = None;
             return;
         }
@@ -132,11 +137,21 @@ impl PeerTable {
         });
     }
 
-    pub fn note_rtt(&mut self, wid: Wid, addr: SocketAddr, rtt_us: u64) -> bool {
+    pub fn note_rtt(
+        &mut self,
+        wid: Wid,
+        addr: SocketAddr,
+        transport: Transport,
+        rtt_us: u64,
+    ) -> bool {
         let Some(entry) = self.peers.get_mut(&wid) else {
             return false;
         };
-        let Some(path) = entry.paths.iter_mut().find(|path| path.addr == addr) else {
+        let Some(path) = entry
+            .paths
+            .iter_mut()
+            .find(|path| path.addr == addr && path.transport == transport)
+        else {
             return false;
         };
         path.rtt_us = Some(match path.rtt_us {
@@ -150,11 +165,15 @@ impl PeerTable {
         true
     }
 
-    pub fn note_loss(&mut self, wid: Wid, addr: SocketAddr) -> bool {
+    pub fn note_loss(&mut self, wid: Wid, addr: SocketAddr, transport: Transport) -> bool {
         let Some(entry) = self.peers.get_mut(&wid) else {
             return false;
         };
-        let Some(path) = entry.paths.iter_mut().find(|path| path.addr == addr) else {
+        let Some(path) = entry
+            .paths
+            .iter_mut()
+            .find(|path| path.addr == addr && path.transport == transport)
+        else {
             return false;
         };
         path.lost += 1;
@@ -162,19 +181,19 @@ impl PeerTable {
         true
     }
 
-    pub fn stale_paths(&self, max_age: Duration, limit: usize) -> Vec<(Wid, SocketAddr)> {
-        let mut out: Vec<(Instant, Wid, SocketAddr)> = Vec::new();
+    pub fn stale_paths(&self, max_age: Duration, limit: usize) -> Vec<(Wid, SocketAddr, Transport)> {
+        let mut out: Vec<(Instant, Wid, SocketAddr, Transport)> = Vec::new();
         for (wid, entry) in &self.peers {
             for path in &entry.paths {
                 if path.probed.elapsed() >= max_age {
-                    out.push((path.probed, *wid, path.addr));
+                    out.push((path.probed, *wid, path.addr, path.transport));
                 }
             }
         }
-        out.sort_by_key(|(probed, _, _)| *probed);
+        out.sort_by_key(|(probed, _, _, _)| *probed);
         out.into_iter()
             .take(limit)
-            .map(|(_, wid, addr)| (wid, addr))
+            .map(|(_, wid, addr, transport)| (wid, addr, transport))
             .collect()
     }
 
@@ -197,24 +216,52 @@ impl PeerTable {
             .collect()
     }
 
-    fn score(path: &Path) -> (u8, u8, u64, u32) {
-        let group = if path.penalized() {
+    fn group_rank(path: &Path) -> u8 {
+        if path.penalized() {
             2
         } else if path.via_gateway {
             1
         } else {
             0
-        };
-        let measured = if path.rtt_us.is_some() { 0 } else { 1 };
-        let rtt = path.rtt_us.unwrap_or(0);
-        (group, measured, rtt, path.lost)
+        }
+    }
+
+    fn transport_rank(transport: Transport) -> u8 {
+        if transport == Transport::Udp { 0 } else { 1 }
+    }
+
+    fn rtt_tied(a: u64, b: u64) -> bool {
+        let (lo, hi) = (a.min(b), a.max(b));
+        (hi - lo) * 100 <= lo * RTT_TIE_PCT
+    }
+
+    fn cmp_paths(a: &Path, b: &Path) -> Ordering {
+        Self::group_rank(a)
+            .cmp(&Self::group_rank(b))
+            .then_with(|| match (a.rtt_us, b.rtt_us) {
+                (Some(x), Some(y)) => {
+                    if Self::rtt_tied(x, y) {
+                        a.lost
+                            .cmp(&b.lost)
+                            .then_with(|| {
+                                Self::transport_rank(a.transport)
+                                    .cmp(&Self::transport_rank(b.transport))
+                            })
+                    } else {
+                        x.cmp(&y).then_with(|| a.lost.cmp(&b.lost))
+                    }
+                }
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => {
+                    Self::transport_rank(a.transport).cmp(&Self::transport_rank(b.transport))
+                }
+            })
     }
 
     fn order(paths: &mut [&Path]) {
         paths.sort_by(|a, b| {
-            Self::score(a)
-                .cmp(&Self::score(b))
-                .then_with(|| b.last_seen.cmp(&a.last_seen))
+            Self::cmp_paths(a, b).then_with(|| b.last_seen.cmp(&a.last_seen))
         });
     }
 
@@ -239,20 +286,27 @@ impl PeerTable {
         self.peers.contains_key(&wid)
     }
 
-    pub fn route(&self, wid: Wid) -> Vec<SocketAddr> {
+    pub fn route(&self, wid: Wid) -> Vec<(SocketAddr, Transport)> {
         let Some(entry) = self.peers.get(&wid) else {
             return Vec::new();
         };
         let mut paths: Vec<&Path> = entry.paths.iter().collect();
         Self::order(&mut paths);
-        paths.into_iter().map(|path| path.addr).collect()
+        paths
+            .into_iter()
+            .map(|path| (path.addr, path.transport))
+            .collect()
     }
 
-    pub fn penalize(&mut self, wid: Wid, addr: SocketAddr) -> bool {
+    pub fn penalize(&mut self, wid: Wid, addr: SocketAddr, transport: Transport) -> bool {
         let Some(entry) = self.peers.get_mut(&wid) else {
             return false;
         };
-        match entry.paths.iter_mut().find(|path| path.addr == addr) {
+        match entry
+            .paths
+            .iter_mut()
+            .find(|path| path.addr == addr && path.transport == transport)
+        {
             Some(path) => {
                 path.penalty_until = Some(Instant::now() + PATH_PENALTY);
                 true
@@ -371,8 +425,9 @@ mod tests {
         table.note(wid, "peer".into(), addr(7003), false, Transport::Udp);
         assert_eq!(table.lookup(wid).unwrap().addr, addr(7003));
         let route = table.route(wid);
-        assert_eq!(route[0], addr(7003));
-        assert!(route.contains(&addr(7001)) && route.contains(&addr(7002)));
+        assert_eq!(route[0], (addr(7003), Transport::Udp));
+        assert!(route.contains(&(addr(7001), Transport::Udp)));
+        assert!(route.contains(&(addr(7002), Transport::Udp)));
     }
 
     #[test]
@@ -382,10 +437,10 @@ mod tests {
         table.note(wid, "peer".into(), addr(7001), true, Transport::Udp);
         table.note(wid, "peer".into(), addr(7002), true, Transport::Udp);
         assert_eq!(table.lookup(wid).unwrap().addr, addr(7002));
-        table.penalize(wid, addr(7002));
+        table.penalize(wid, addr(7002), Transport::Udp);
         assert_eq!(table.lookup(wid).unwrap().addr, addr(7001));
-        assert_eq!(table.route(wid)[0], addr(7001));
-        assert_eq!(table.route(wid).last(), Some(&addr(7002)));
+        assert_eq!(table.route(wid)[0], (addr(7001), Transport::Udp));
+        assert_eq!(table.route(wid).last(), Some(&(addr(7002), Transport::Udp)));
         for path in table.peers.get_mut(&wid).unwrap().paths.iter_mut() {
             if path.addr == addr(7002) {
                 path.penalty_until = Some(Instant::now() - Duration::from_millis(1));
@@ -405,6 +460,72 @@ mod tests {
         assert_eq!(paths.len(), PATH_MAX);
         assert!(!paths.iter().any(|path| path.addr == addr(7001)));
         assert!(paths.iter().any(|path| path.addr == addr(7005)));
+    }
+
+    #[test]
+    fn udp_path_wins_rtt_ties_against_tcp() {
+        let wid = Wid::from_bytes([6; WID_BYTES]);
+        let mut table = PeerTable::default();
+        table.note(wid, "peer".into(), addr(7101), false, Transport::Tcp);
+        table.note(wid, "peer".into(), addr(7102), false, Transport::Udp);
+        table.note_rtt(wid, addr(7101), Transport::Tcp, 10_000);
+        table.note_rtt(wid, addr(7102), Transport::Udp, 10_000);
+        assert_eq!(table.lookup(wid).unwrap().addr, addr(7102));
+        assert_eq!(table.route(wid)[0], (addr(7102), Transport::Udp));
+        assert_eq!(table.route(wid)[1], (addr(7101), Transport::Tcp));
+    }
+
+    #[test]
+    fn udp_path_keeps_priority_within_rtt_tie_band() {
+        let wid = Wid::from_bytes([7; WID_BYTES]);
+        let mut table = PeerTable::default();
+        table.note(wid, "peer".into(), addr(7101), false, Transport::Tcp);
+        table.note(wid, "peer".into(), addr(7102), false, Transport::Udp);
+        table.note_rtt(wid, addr(7101), Transport::Tcp, 9_500);
+        table.note_rtt(wid, addr(7102), Transport::Udp, 10_000);
+        assert_eq!(table.lookup(wid).unwrap().addr, addr(7102));
+        table.note_rtt(wid, addr(7101), Transport::Tcp, 4_000);
+        table.note_rtt(wid, addr(7102), Transport::Udp, 10_000);
+        assert_eq!(table.lookup(wid).unwrap().addr, addr(7101));
+    }
+
+    #[test]
+    fn clean_tcp_path_beats_lossy_udp_tie() {
+        let wid = Wid::from_bytes([8; WID_BYTES]);
+        let mut table = PeerTable::default();
+        table.note(wid, "peer".into(), addr(7101), false, Transport::Tcp);
+        table.note(wid, "peer".into(), addr(7102), false, Transport::Udp);
+        table.note_rtt(wid, addr(7101), Transport::Tcp, 10_000);
+        table.note_rtt(wid, addr(7102), Transport::Udp, 10_000);
+        table.note_loss(wid, addr(7102), Transport::Udp);
+        table.note_loss(wid, addr(7102), Transport::Udp);
+        assert_eq!(table.lookup(wid).unwrap().addr, addr(7101));
+    }
+
+    #[test]
+    fn unmeasured_udp_path_leads_unmeasured_tcp() {
+        let wid = Wid::from_bytes([9; WID_BYTES]);
+        let mut table = PeerTable::default();
+        table.note(wid, "peer".into(), addr(7101), false, Transport::Udp);
+        table.note(wid, "peer".into(), addr(7102), false, Transport::Tcp);
+        assert_eq!(table.route(wid)[0], (addr(7101), Transport::Udp));
+        assert_eq!(table.route(wid)[1], (addr(7102), Transport::Tcp));
+    }
+
+    #[test]
+    fn same_addr_holds_one_path_per_transport() {
+        let wid = Wid::from_bytes([10; WID_BYTES]);
+        let mut table = PeerTable::default();
+        table.note(wid, "peer".into(), addr(7200), false, Transport::Udp);
+        table.note(wid, "peer".into(), addr(7200), false, Transport::Tcp);
+        table.note(wid, "peer".into(), addr(7200), false, Transport::Udp);
+        let paths = &table.peers.get(&wid).unwrap().paths;
+        assert_eq!(paths.len(), 2);
+        table.note_rtt(wid, addr(7200), Transport::Tcp, 8_000);
+        let report = table.paths_report(wid);
+        assert_eq!(report.len(), 2);
+        assert!(report.iter().any(|stat| stat.transport == Transport::Udp && stat.rtt.is_none()));
+        assert!(report.iter().any(|stat| stat.transport == Transport::Tcp && stat.rtt.is_some()));
     }
 
     #[test]

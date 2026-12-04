@@ -5,10 +5,12 @@ use winw_net::node::{Mode, Node};
 use winw_net::table::PeerInfo;
 
 pub fn resolve(node: &Node, target: &str, timeout: Duration) -> Option<PeerInfo> {
-    match Wid::decode(target) {
-        Ok(wid) => node.wait_peer(wid, timeout),
-        Err(_) => node.wait_alias(target, timeout),
+    if let Ok(wid) = Wid::decode(target) {
+        if let Some(peer) = node.wait_peer(wid, timeout / 2) {
+            return Some(peer);
+        }
     }
+    node.wait_alias(target, timeout / 2)
 }
 
 pub fn text_frame(text: &str) -> Vec<u8> {

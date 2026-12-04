@@ -84,6 +84,7 @@ struct Wire<'a> {
     seg_count: u16,
     data: &'a [u8],
     compressed: bool,
+    transport: Transport,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,7 +129,7 @@ struct Partial {
 }
 
 type AckRegistry = HashMap<(Wid, u32, u16), Sender<(u16, Vec<u8>)>>;
-type PingRegistry = HashMap<u32, (Sender<Instant>, Wid, SocketAddr, Instant)>;
+type PingRegistry = HashMap<u32, (Sender<Instant>, Wid, SocketAddr, Transport, Instant)>;
 
 struct Shared {
     wid: Wid,
@@ -447,12 +448,13 @@ impl Node {
 
     pub fn ping(&self, peer: PeerInfo, timeout: Duration) -> Option<Duration> {
         let nonce = self.shared.seq.fetch_add(1, Ordering::Relaxed);
+        let transport = self.shared.resolve_transport(peer.addr);
         let (tx, rx) = channel::<Instant>();
         self.shared
             .pings
             .lock()
             .unwrap()
-            .insert(nonce, (tx, peer.wid, peer.addr, Instant::now()));
+            .insert(nonce, (tx, peer.wid, peer.addr, transport, Instant::now()));
         let packet = Packet::new(
             Kind::Ping,
             false,
@@ -482,14 +484,22 @@ impl Node {
         }
         let seg_count = segs as u16;
         let msg_id = self.shared.seq.fetch_add(1, Ordering::Relaxed);
+        let hops = self.shared.table.lock().unwrap().route(peer.wid);
         match mode {
             Mode::Fast => {
+                let (addr, transport) = hops
+                    .first()
+                    .copied()
+                    .unwrap_or((peer.addr, self.shared.resolve_transport(peer.addr)));
+                let mut hop = peer.clone();
+                hop.addr = addr;
                 let wire = Wire {
-                    peer: &peer,
+                    peer: &hop,
                     msg_id,
                     seg_count,
                     data: &payload,
                     compressed,
+                    transport,
                 };
                 for index in 0..seg_count {
                     self.send_seg(&wire, index, false);
@@ -497,12 +507,12 @@ impl Node {
                 Ok(())
             }
             Mode::Rely => {
-                let mut route = self.shared.table.lock().unwrap().route(peer.wid);
+                let mut route = hops;
                 if route.is_empty() {
-                    route = vec![peer.addr];
+                    route = vec![(peer.addr, self.shared.resolve_transport(peer.addr))];
                 }
                 let probe = (route.len() > 1).then_some(PATH_PROBE);
-                for (attempt, addr) in route.iter().enumerate() {
+                for (attempt, (addr, transport)) in route.iter().enumerate() {
                     let mut hop = peer.clone();
                     hop.addr = *addr;
                     let wire = Wire {
@@ -511,11 +521,16 @@ impl Node {
                         seg_count,
                         data: &payload,
                         compressed,
+                        transport: *transport,
                     };
                     match self.send_reliable(&wire, probe) {
                         Ok(()) => return Ok(()),
                         Err(NetError::Timeout) if attempt + 1 < route.len() => {
-                            self.shared.table.lock().unwrap().penalize(peer.wid, *addr);
+                            self.shared
+                                .table
+                                .lock()
+                                .unwrap()
+                                .penalize(peer.wid, *addr, *transport);
                         }
                         Err(error) => return Err(error),
                     }
@@ -588,7 +603,8 @@ impl Node {
                     },
                 );
                 packet.compressed = wire.compressed;
-                self.shared.send_packet(wire.peer.addr, &packet);
+                self.shared
+                    .send_packet_over(wire.peer.addr, wire.transport, &packet);
             });
         } else {
             SEAL_SCRATCH.with(|scratch| {
@@ -608,7 +624,8 @@ impl Node {
                     },
                 );
                 packet.compressed = wire.compressed;
-                self.shared.send_packet(wire.peer.addr, &packet);
+                self.shared
+                    .send_packet_over(wire.peer.addr, wire.transport, &packet);
             });
         }
     }
@@ -1036,13 +1053,13 @@ fn hello_loop(shared: Arc<Shared>, peers: Vec<BootPeer>, period: Duration) {
                 }
             }
         }
-        for (wid, addr) in shared
+        for (wid, addr, transport) in shared
             .table
             .lock()
             .unwrap()
             .stale_paths(period, PROBE_BUDGET)
         {
-            shared.send_path_ping(wid, addr);
+            shared.send_path_ping(wid, addr, transport);
         }
         let mut slept = Duration::ZERO;
         while slept < period && shared.running.load(Ordering::Relaxed) {
@@ -1061,23 +1078,23 @@ fn sweeper_loop(shared: Arc<Shared>) {
             let _ = shared.events.send(Event::PeerDown { wid });
         }
         {
-            let expired: Vec<(Wid, SocketAddr)> = {
+            let expired: Vec<(Wid, SocketAddr, Transport)> = {
                 let mut pings = shared.pings.lock().unwrap();
                 let stale: Vec<u32> = pings
                     .iter()
-                    .filter(|(_, (_, _, _, sent))| sent.elapsed() >= PONG_LOSS_TIMEOUT)
+                    .filter(|(_, (_, _, _, _, sent))| sent.elapsed() >= PONG_LOSS_TIMEOUT)
                     .map(|(seq, _)| *seq)
                     .collect();
                 stale
                     .iter()
                     .filter_map(|seq| pings.remove(seq))
-                    .map(|(_, wid, addr, _)| (wid, addr))
+                    .map(|(_, wid, addr, transport, _)| (wid, addr, transport))
                     .collect()
             };
             if !expired.is_empty() {
                 let mut table = shared.table.lock().unwrap();
-                for (wid, addr) in expired {
-                    table.note_loss(wid, addr);
+                for (wid, addr, transport) in expired {
+                    table.note_loss(wid, addr, transport);
                 }
             }
         }
@@ -1141,15 +1158,16 @@ impl Shared {
             if self.key.is_some() && !self.table.lock().unwrap().knows(peeked.src) {
                 return;
             }
-            if let Some(addr) = self
+            if let Some((addr, hop_transport)) = self
                 .table
                 .lock()
                 .unwrap()
-                .lookup(peeked.dst)
-                .map(|peer| peer.addr)
+                .route(peeked.dst)
+                .first()
+                .copied()
             {
                 if addr != from {
-                    self.raw_send(addr, &*bytes);
+                    self.raw_send_over(addr, hop_transport, &*bytes);
                 }
             }
             return;
@@ -1200,7 +1218,7 @@ impl Shared {
                     packet.seq,
                     Body::Pong,
                 );
-                self.send_packet(from, &pong);
+                self.send_packet_over(from, transport, &pong);
             }
             Kind::Pong => {
                 let now = Instant::now();
@@ -1209,10 +1227,15 @@ impl Shared {
                     .lock()
                     .unwrap()
                     .get(&packet.seq)
-                    .map(|(tx, wid, addr, sent)| (tx.clone(), *wid, *addr, *sent));
-                if let Some((tx, wid, addr, sent)) = entry {
+                    .map(|(tx, wid, addr, transport, sent)| {
+                        (tx.clone(), *wid, *addr, *transport, *sent)
+                    });
+                if let Some((tx, wid, addr, transport, sent)) = entry {
                     let rtt_us = (now - sent).as_micros() as u64;
-                    self.table.lock().unwrap().note_rtt(wid, addr, rtt_us);
+                    self.table
+                        .lock()
+                        .unwrap()
+                        .note_rtt(wid, addr, transport, rtt_us);
                     let _ = tx.send(now);
                 }
             }
@@ -1591,15 +1614,15 @@ impl Shared {
         }
     }
 
-    fn send_path_ping(&self, to_wid: Wid, addr: SocketAddr) {
+    fn send_path_ping(&self, to_wid: Wid, addr: SocketAddr, transport: Transport) {
         let nonce = self.seq.fetch_add(1, Ordering::Relaxed);
         let (tx, _rx) = channel::<Instant>();
         self.pings
             .lock()
             .unwrap()
-            .insert(nonce, (tx, to_wid, addr, Instant::now()));
+            .insert(nonce, (tx, to_wid, addr, transport, Instant::now()));
         let packet = Packet::new(Kind::Ping, false, self.wid, to_wid, nonce, Body::Ping);
-        self.send_packet(addr, &packet);
+        self.send_packet_over(addr, transport, &packet);
     }
 
     fn send_hello(&self, to: SocketAddr) {
@@ -1669,6 +1692,13 @@ impl Shared {
 
     fn raw_send(&self, to: SocketAddr, bytes: &[u8]) {
         let transport = self.resolve_transport(to);
+        self.tx_bytes
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        let link = self.link_for(to, transport);
+        let _ = link.send_to(to, bytes);
+    }
+
+    fn raw_send_over(&self, to: SocketAddr, transport: Transport, bytes: &[u8]) {
         self.tx_bytes
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
         let link = self.link_for(to, transport);
